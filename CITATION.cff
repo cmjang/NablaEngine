@@ -1,5 +1,5 @@
 cff-version: 1.2.0
-message: "If you use this software, please cite it as below."
+message: "If you use this software, please cite the paper below."
 type: software
 title: "NablaEngine: fast and exact differentiable physics simulation for embodied AI"
 abstract: >-
@@ -29,3 +29,23 @@ keywords:
   - MuJoCo
   - robotics
   - humanoid
+preferred-citation:
+  type: article
+  title: "NablaEngine: Efficient Differentiable Simulation with Exact Gradients of Convex Soft-Contact Dynamics for Robotics"
+  authors:
+    - family-names: Lu
+      given-names: Weyl
+    - family-names: Yao
+      given-names: Shaoxiong
+    - family-names: Zhu
+      given-names: Gao
+    - family-names: Lai
+      given-names: Weijie
+    - family-names: Chen
+      given-names: Yubei
+  journal: "arXiv preprint arXiv:2612.14423"
+  year: 2026
+  url: "https://arxiv.org/abs/2612.14423"
+  identifiers:
+    - type: other
+      value: "arXiv:2612.14423"

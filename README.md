@@ -4,8 +4,11 @@
 
 *Pronounced "Nabla Engine".*
 
+**Paper:** [NablaEngine: Efficient Differentiable Simulation with Exact Gradients of Convex Soft-Contact Dynamics for Robotics](https://arxiv.org/abs/2612.14423) (arXiv:2612.14423)
+
 ## News
 
+- **2026-12-09:** the NablaEngine paper is on arXiv: [NablaEngine: Efficient Differentiable Simulation with Exact Gradients of Convex Soft-Contact Dynamics for Robotics](https://arxiv.org/abs/2612.14423).
 - **2026-12-02:** [∇PO (NablaPO)](https://github.com/sailab-ai/NablaPO), policy learning through the engine's gradients:
   humanoid tracking, joystick walking, terrain, object interaction and control benchmarks
   ([paper](https://arxiv.org/abs/2611.39503), [project page](https://sailab.ai/nablapo/)).
@@ -52,7 +55,8 @@ function, with bitwise the same results in both.
 **Used by.** [∇PO (NablaPO)](https://github.com/sailab-ai/NablaPO), policy learning through the engine's gradients, and
 [∇Mimic (NablaMimic)](https://github.com/sailab-ai/NablaMimic), whole-body motion tracking built on it.
 
-**Papers.** [∇PO: Ultra-Efficient Policy Optimization Through Environment Gradients](https://arxiv.org/abs/2611.39503) ([project page](https://sailab.ai/nablapo/)) ·
+**Papers.** [NablaEngine: Efficient Differentiable Simulation with Exact Gradients of Convex Soft-Contact Dynamics for Robotics](https://arxiv.org/abs/2612.14423) ·
+[∇PO: Ultra-Efficient Policy Optimization Through Environment Gradients](https://arxiv.org/abs/2611.39503) ([project page](https://sailab.ai/nablapo/)) ·
 [∇Mimic: Ultra-Efficient Humanoid Control with Differentiable Simulation](https://arxiv.org/abs/2610.41654) ([project page](https://sailab.ai/nablamimic/))
 
 ## Scope
@@ -202,13 +206,16 @@ G1 (BSD-3-Clause, `fixtures/mjlab/LICENSE`) with mjlab's configuration (Apache-2
 
 ## Citation
 
-A paper reference will be added here. Until then, please cite the software (`CITATION.cff`):
+If you use NablaEngine, please cite the paper:
 
 ```bibtex
-@software{nablaengine,
-  title  = {NablaEngine: fast and exact differentiable physics simulation for embodied AI},
-  author = {Lu, Weyl and Zhu, Gao and Yao, Shaoxiong and Chen, Yubei and {The NablaEngine contributors}},
-  year   = {2026},
-  url    = {https://github.com/sailab-ai/NablaEngine}
+@article{lu2026nablaengine,
+  title   = {NablaEngine: Efficient Differentiable Simulation with Exact Gradients of Convex Soft-Contact Dynamics for Robotics},
+  author  = {Lu, Weyl and Yao, Shaoxiong and Zhu, Gao and Lai, Weijie and Chen, Yubei},
+  journal = {arXiv preprint arXiv:2612.14423},
+  year    = {2026},
+  url     = {https://arxiv.org/abs/2612.14423}
 }
 ```
+
+The software entry is in `CITATION.cff`.
