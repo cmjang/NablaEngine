@@ -27,6 +27,11 @@ friction fields `dof_frictionloss`, `frictionloss_solref`, `frictionloss_solimp`
 `docs/api.md` "Joint dry friction per world"), and the actuator gains `actuator_kp`, `actuator_kv` (`docs/api.md`
 "Actuator gains per world").
 
+`torch_ffi.build` and `torch_ffi.init` accept the same [tree scheduling options](api.md#tree-sleeping-and-dynamic-islands)
+as JAX. Pass `sleeping=True` or `islands=True` when building from a model.
+Loading the resulting artifact by path restores its schedule. Scheduled builds
+leave the architecture's default artifact unchanged.
+
 ## Installation and the build artifact
 
 `pip install nablaengine[torch]`: NumPy, MuJoCo 3.17 and PyTorch, no JAX (`nablaengine[jax]` is the JAX interface's

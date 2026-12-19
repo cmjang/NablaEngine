@@ -23,7 +23,8 @@ functions have the same names, arguments and results (see "PyTorch" below).
 info = jax_ffi.init(model_dir=None, model=None, foot_pairs=None, terrain=None, com_body=None, params=None,
                     max_contacts=None, max_rows=None, motor_limits=None, contact_forces=False, actuator=None,
                     contact_surrogate=False, foot_wrench=None, contact_frame=False, contact_grad=False,
-                    noslip_pairs=None, foot_normal=False, capacity_diag=False)
+                    noslip_pairs=None, foot_normal=False, capacity_diag=False,
+                    sleeping=False, sleep_tol=1e-6, islands=False)
 ```
 
 Loads (or builds) the library for a model and registers the FFI targets. Idempotent, and called implicitly by every
@@ -40,6 +41,46 @@ The returned dict holds the library path and cache key, `arch`, `arch_flags`, `e
 `"fused"` with `DK_FOREST_FUSED=1`), `adj_stage`, `com_body`, `com_layout` (`{name: (offset, width)}` of the `com`
 row), `com_words`, `con_words` (words per contact), `maxcon`, `nefc`, `kinematics_error` (why the library's kinematics
 kernels do not cover the model, else empty) and `built`. Log it with your results.
+
+## Tree sleeping and dynamic islands
+
+The CUDA forest engine accepts two independent build options. Both default to
+`False`. The default uses the existing code and tape layout.
+
+```python
+info = jax_ffi.init(model=m, foot_pairs=fp, sleeping=True, sleep_tol=1e-6, islands=True)
+```
+
+**Sleeping** checks the whole tree each substep. Every absolute joint velocity
+must be below `sleep_tol` in the model's velocity units. Collision detection
+still sees its geoms. Any detected contact wakes both participants for that
+substep. Controls, actuator bias, violated joint limits, friction-loss rows,
+external wrenches and nonzero gravity loads also keep a tree awake. Under
+gravity the engine computes the bias forces before deciding which mass
+matrix rows it can skip. A sleeping tree retains its pose and velocity and
+clears its acceleration warm start. No timer or persistent state is required.
+
+This option changes differentiation. Sleeping cuts the state gradient even
+though the pose is held. An awake substep uses the ordinary analytic adjoint,
+including the first contact. The discrete decision is held fixed during
+differentiation. Gradients cannot propagate through a preceding sleeping
+substep. The tape stores one 64-bit mask per world and substep in the header
+(including a previously reserved word, with the usual record alignment).
+Use `forest_engine.tape.decode(..., sleeping=True)["awake_mask"]` to inspect it.
+
+**Islands** groups trees connected by contacts in each world. The static world
+does not connect two objects touching the floor. Limit and friction-loss rows
+belong to their tree. The warp factors and solves each connected block using
+the original DOF indices and packed triangle storage. Newton line search and
+convergence remain world-wide so the stopping rule is unchanged. The adjoint
+reconstructs the partition from the recorded contact pairs. The option can
+save work on many small disconnected trees. Benchmark your model, especially
+if most DOFs form one connected component.
+
+Both options use the one-warp packed solver (up to 64 DOFs). They require
+`DK_FOREST_LATENCY=0`, `DK_FOREST_TREE_CHOL=0`, and no equality constraints,
+tendons, BAM actuators or noslip pass. See `scripts/forest_schedule_check.py`
+for reproducible checks.
 
 ## Shapes
 
