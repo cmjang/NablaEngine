@@ -1640,7 +1640,11 @@ def cuda_source(m, max_contacts=None, terrain=None, params=None, max_rows=None, 
         src = bam_hooks.engine(src, bam, m.nv)
     from nablaengine.g1_engine import exact_replay, replay_guard
     src = exact_replay.apply(src, m)
-    return replay_guard.apply(src, m, terrain)
+    src = replay_guard.apply(src, m, terrain)
+    if terrain is not None:
+        from nablaengine import terrain_native
+        src = terrain_native.apply_record(src)
+    return src
 
 
 def engine_constants(m, foot_pairs, terrain=None, com_body=None):

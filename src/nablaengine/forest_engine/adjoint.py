@@ -1688,7 +1688,11 @@ def cuda_source(m, max_contacts=None, terrain=None, max_rows=None, params=None, 
     src = solref.apply(src, m)
     from nablaengine.forest_engine import free_gyro
     src = free_gyro.apply(src, m)
-    return margin.engine(src, m)
+    src = margin.engine(src, m)
+    if terrain is not None:
+        from nablaengine import terrain_native
+        src = terrain_native.apply_record(src)
+    return src
 
 
 def auto_stage(m):
