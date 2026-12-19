@@ -38,94 +38,145 @@ def device(forest=False, m=None):
     # Redirect this instance only. Model mesh constants can coexist in the same unit.
     for key, _, _ in MESH_LAYOUT:
         src = re.sub(rf'\b{key}\b', 'g_ter.' + key, src)
-    src = double_dual() + SINK + src.replace('CSink', 'RoundSink')
+    src = SINK + src.replace('CSink', 'RoundSink')
     src = re.sub(r'\bCY_([A-Z_0-9]+)', r'TCY_\1', src)
     prefix = DUAL_DEVICE + '#ifndef DK_RF_DEVICE\n#define DK_RF_DEVICE\n' + RF_DEVICE + '#endif\n'
     prefix += '__device__ __forceinline__ void make_frame_vjp(const float*, const float*, float*);\n'
+    # RF and D1 also find the model's capsule-box templates via ADL.
+    cb = model_hooks.capbox_source() + model_hooks.CB_DIR_VJP
+    cb = re.sub(r'\b(cb_\w+_t)<', r'terrain_cb::\1<', cb)
     return (prefix + 'namespace terrain_ccd {\n' + src + ELLIPSOID + CYL_ANALYTIC + '\n}\n'
-            + 'namespace terrain_cb {\n' + model_hooks.capbox_source() + model_hooks.CB_DIR_VJP + '\n}\n'
+            + 'namespace terrain_cb {\n' + cb + '\n}\n'
             + CAPSULE + FORWARD.replace('@@CAPSULE@@', CAPSULE_CALL))
 
 
 ELLIPSOID = r'''
-// GJK/EPA identifies the robot feature. In the subspace perpendicular to that
-// feature, solve for the closest point of the projected ellipsoid. For shape
-// matrix A and offset x, v=(A+lambda I)^-1 x, v' A v=1. A Newton correction
-// at the root differentiates this constraint implicitly, avoiding derivatives
-// of the nearly coincident support points of a converged smooth GJK simplex.
+// GJK/EPA selects the robot feature. Project onto its fixed axes P in
+// robot coordinates R. With C the world ellipsoid shape matrix and
+// A=P R' C R P, solve v=(A+lambda I)^-1 x, v' A v=1 on that subspace.
+struct EllipsoidHit {
+  float inv[9], v[3], h[3], lambda, length;
+};
+
+__device__ __forceinline__ void ellipsoid_mul(const float* b, const float* x, float* y) {
+  float u[3]; mtv3(b+3,x,u);
+  for(int i=0;i<3;i++) u[i]*=b[12+i]*b[12+i];
+  mv3(b+3,u,y);
+}
+
 __device__ __noinline__ bool ellipsoid_feature(int gt, const float* p, const float* q, const float* sz,
-    const float* b, const float* n, const float* midpoint, float depth, int j, D64& dist, D64* pos, D64* normal) {
-  float rf[9], local[3];
-  quat2mat(q,rf);
-  mtv3(rf,n,local);
-  D64 R[9], offset[3], T[9], x[3], A[9];
-  double radius=gt==3 ? 0. : sz[0];
-  // A converged FP32 GJK normal may still have a small component along
-  // a supporting edge. Identify free axes from the robot witness instead.
-  float delta[3], witness[3];
-  for(int k=0;k<3;k++) delta[k]=(midpoint[k]-p[k])+(float(radius)+.5f*depth)*n[k];
-  mtv3(rf,delta,witness);
+    const float* b, RoundSink& o, EllipsoidHit* save) {
+  const float* n=o.fr[0];
+  const float radius=gt==3 ? 0.f : sz[0];
+  float R[9], local[3], delta[3], offset[3], witness[3], x[3];
+  quat2mat(q,R);
+  mtv3(R,n,local);
+  // The GJK normal may have a residual component along a supporting edge.
+  // Use the robot witness to distinguish a free axis from an endpoint.
+  for(int k=0;k<3;k++) {
+    delta[k]=(o.pos[0][k]-p[k])+(radius+.5f*o.dist[0])*n[k];
+    offset[k]=p[k]-b[k];
+  }
+  mtv3(R,delta,witness);
+  mtv3(R,offset,x);
   bool fixed[3];
+  float T[9], A[9];
   for(int i=0;i<3;i++) {
-    offset[i]=D64(double(p[i])-b[i],j==i);
-    float col[3]={rf[i],rf[3+i],rf[6+i]}, axis[3]={0,0,0}, dc[3];
-    if(j>=3) axis[j-3]=1.f;
-    cross(axis,col,dc);
-    for(int k=0;k<3;k++) R[3*k+i]=D64(col[k],dc[k]);
     float extent=gt==3 ? sz[i] : (gt==2 && i==2 ? sz[1] : 0.f);
     fixed[i]=fabsf(local[i])>1e-3f || fabsf(witness[i])>=extent-1e-6f;
-  }
-  t_mtv3(R,offset,x);
-  for(int i=0;i<3;i++) {
-    double extent=gt==3 ? sz[i] : (gt==2 && i==2 ? sz[1] : 0.);
-    x[i]=fixed[i] ? x[i]+(witness[i]>0.f ? extent : -extent) : D64(0.);
+    x[i]=fixed[i] ? x[i]+(witness[i]>0.f ? extent : -extent) : 0.f;
     for(int k=0;k<3;k++) {
-      T[3*i+k]=D64(0.);
-      for(int l=0;l<3;l++) T[3*i+k]+=R[3*l+i]*b[3+3*l+k];
-      T[3*i+k]*=b[12+k];
+      float t=0.f;
+      for(int l=0;l<3;l++) t+=R[3*l+i]*b[3+3*l+k];
+      T[3*i+k]=fixed[i] ? t*b[12+k] : 0.f;
     }
   }
-  double support2=0.;
+  float support2=0.f;
   for(int i=0;i<3;i++) for(int k=0;k<3;k++) {
-    A[3*i+k]=fixed[i] && fixed[k] ? t_dot3(T+3*i,T+3*k) : D64(0.);
-    support2+=local[i]*A[3*i+k].v*local[k];
+    A[3*i+k]=dot3(T+3*i,T+3*k);
+    support2+=local[i]*A[3*i+k]*local[k];
   }
-  if(!(support2>1e-28)) return false;
-  D64 lambda((depth+radius)*sqrt(support2)), v[3];
+  if(!(support2>1e-28f)) return false;
+  float lambda=(o.dist[0]+radius)*sqrtf(support2), inv[9], v[3], hv[3];
   for(int it=0;it<6;it++) {
-    // Symmetric inverse by cofactors, with identity on excluded dimensions.
-    D64 a=fixed[0]?A[0]+lambda:D64(1.), e=fixed[1]?A[4]+lambda:D64(1.);
-    D64 h=fixed[2]?A[8]+lambda:D64(1.), c=A[1], f=A[2], g=A[5];
-    D64 inv[9]={e*h-g*g,f*g-c*h,c*g-e*f,
-                f*g-c*h,a*h-f*f,c*f-a*g,
-                c*g-e*f,c*f-a*g,a*e-c*c};
-    D64 det=a*inv[0]+c*inv[1]+f*inv[2];
-    if(!(fabs(det.v)>1e-40)) return false;
-    for(int k=0;k<9;k++) inv[k]/=det;
-    D64 y[3], u[3];
-    t_mv3(inv,x,v);
-    t_mv3(A,v,y);
-    t_mv3(inv,v,u);
-    D64 residual=t_dot3(v,y)-1., denom=2.*t_dot3(y,u);
-    if(it==5) { if(!(fabs(residual.v)<1e-8)) return false; break; }
-    if(!(fabs(denom.v)>1e-20)) return false;
+    float a=fixed[0]?A[0]+lambda:1.f, e=fixed[1]?A[4]+lambda:1.f;
+    float h=fixed[2]?A[8]+lambda:1.f, c=A[1], f=A[2], g=A[5];
+    inv[0]=e*h-g*g; inv[1]=inv[3]=f*g-c*h; inv[2]=inv[6]=c*g-e*f;
+    inv[4]=a*h-f*f; inv[5]=inv[7]=c*f-a*g; inv[8]=a*e-c*c;
+    float det=a*inv[0]+c*inv[1]+f*inv[2];
+    if(!(fabsf(det)>1e-35f)) return false;
+    float scale=1.f/det;
+    for(int k=0;k<9;k++) inv[k]*=scale;
+    for(int k=0;k<3;k++) if(!fixed[k]) inv[4*k]=0.f;
+    float y[3];
+    mv3(inv,x,v); mv3(A,v,y); mv3(inv,y,hv);
+    float residual=dot3(v,y)-1.f, denom=2.f*dot3(hv,v);
+    if(!(fabsf(denom)>1e-20f)) return false;
+    if(fabsf(residual)<5e-7f || it==5) {
+      if(!(fabsf(residual)<1e-5f)) return false;
+      break;
+    }
     lambda+=residual/denom;
   }
-  D64 norm=t_sqrt(t_dot3(v,v));
-  if(!(norm.v>1e-15)) return false;
-  dist=lambda*norm-radius;
-  D64 scaled[3], point[3];
-  t_mtv3(T,v,scaled);
-  t_mv3(T,scaled,point);
-  t_mv3(R,v,normal);
-  t_mv3(R,point,pos);
-  double alignment=0.;
-  for(int i=0;i<3;i++) {
-    normal[i]/=norm;
-    pos[i]+=D64(b[i])+.5*dist*normal[i];
-    alignment+=normal[i].v*n[i];
+  float length=sqrtf(dot3(v,v)), dist=lambda*length-radius;
+  if(!(length>1e-15f && dist<0.f)) return false;
+  float w[3], normal[3], z[3];
+  mv3(R,v,w);
+  for(int i=0;i<3;i++) normal[i]=w[i]/length;
+  if(!(dot3(normal,n)>.99f)) return false;
+  ellipsoid_mul(b,w,z);
+  o.dist[0]=dist;
+  for(int i=0;i<3;i++) o.pos[0][i]=b[i]+z[i]+.5f*dist*normal[i];
+  ::make_frame(normal,o.fr[0]);
+  if(save) {
+    for(int k=0;k<9;k++) save->inv[k]=inv[k];
+    for(int k=0;k<3;k++) { save->v[k]=v[k]; save->h[k]=hv[k]; }
+    save->lambda=lambda;
+    save->length=length;
   }
-  return alignment>.99 && dist.v<0.;
+  return true;
+}
+
+// Reverse the normal N=Rv/|v|, gap D=lambda |v|-radius and midpoint
+// b+C Rv+D N/2. The feature and the terrain pose are held fixed.
+__device__ __noinline__ void ellipsoid_vjp(const EllipsoidHit& hit, const float* p, const float* q,
+    const float* b, float dist, const float* fr, const float* cot, float* gb) {
+  const float *v=hit.v, *inv=hit.inv;
+  float R[9], w[3], z[3], nb[3], wb[3], vb[3];
+  quat2mat(q,R);
+  mv3(R,v,w);
+  ellipsoid_mul(b,w,z);
+  make_frame_vjp(fr,cot+4,nb);
+  float db=cot[0]+.5f*dot3(fr,cot+1), il=1.f/hit.length;
+  ellipsoid_mul(b,cot+1,wb);
+  for(int k=0;k<3;k++) {
+    nb[k]+=.5f*dist*cot[k+1];
+    wb[k]+=il*nb[k];
+  }
+  mtv3(R,wb,vb);
+  float lb=hit.lambda*db-il*dot3(nb,fr);
+  for(int k=0;k<3;k++) vb[k]+=il*lb*v[k];
+
+  // Differentiate (A+lambda I)v=x and v' A v=1 together. Eliminating
+  // d(lambda) gives x_bar=g+2 alpha inv A v, A_bar=(alpha v-x_bar)v'.
+  // inv is zero on free axes. Reuse h=inv A v and Newton's checked denominator.
+  const float* h=hit.h;
+  float g[3], xb[3];
+  mv3(inv,vb,g);
+  float alpha=(hit.length*db-dot3(g,v))/(2.f*dot3(h,v));
+  for(int k=0;k<3;k++) xb[k]=g[k]+2.f*alpha*h[k];
+  mv3(R,xb,gb+6);
+
+  // Rotate the robot basis about its center, d(Ra)=omega x Ra.
+  float cx[3], arm[3], torque[3];
+  ellipsoid_mul(b,gb+6,cx);
+  for(int k=0;k<3;k++) {
+    wb[k]+=2.f*alpha*z[k]-cx[k];
+    arm[k]=(p[k]-b[k])-z[k];
+  }
+  cross(w,wb,torque);
+  cross(gb+6,arm,gb+9);
+  for(int k=0;k<3;k++) gb[9+k]+=torque[k];
 }
 '''
 
@@ -199,7 +250,8 @@ __device__ bool terrain_flip(int gt, int tt) {
   return tt == 6 || (gt < tt && gt != 3);
 }
 __device__ void terrain_round_contacts(int gt, const float* p, const float* q, const float* sz,
-                                      int e, terrain_ccd::RoundSink& o) {
+                                      int e, terrain_ccd::RoundSink& o,
+                                      terrain_ccd::EllipsoidHit* hit=nullptr) {
   int tt; float row[19]; const float* b=terrain_contact_row(e,&tt,row);
   if(gt==2 && sz[1]<=1e-12f)gt=1;
   o.n = 0; o.unsupported = 0;
@@ -222,21 +274,14 @@ __device__ void terrain_round_contacts(int gt, const float* p, const float* q, c
     float n[3]; for (int k=0;k<3;k++) n[k]=-o.fr[i][k];
     make_frame(n, o.fr[i]);
   }
-  if (tt==7 && o.n==1) {
-    terrain_ccd::D64 d, x[3], n[3];
-    if(terrain_ccd::ellipsoid_feature(gt,p,q,sz,b,o.fr[0],o.pos[0],o.dist[0],-1,d,x,n)) {
-      float axis[3];
-      o.dist[0]=float(d.v);
-      for(int k=0;k<3;k++) {o.pos[0][k]=float(x[k].v);axis[k]=float(n[k].v);}
-      make_frame(axis,o.fr[0]);
-    }
-  }
+  if(tt==7 && o.n==1) terrain_ccd::ellipsoid_feature(gt,p,q,sz,b,o,hit);
 }
 template<class S>
 __device__ void terrain_round(S& s, int pair, int g, int e) {
   int tt;
   const float* b;
   float rb;
+  int mi=0;
 #if TERRAIN_NOBJ > 0
   if(e>=OBJ_E0) {
     b=ter_box(e);
@@ -246,7 +291,8 @@ __device__ void terrain_round(S& s, int pair, int g, int e) {
       if(!g_ter.grid || !(b[13]>=0.f && b[13]<g_ter.grid[12]) || b[13]!=floorf(b[13])) {
         atomicOr(&s.unsupported,4); return;
       }
-      rb=g_ter.grid[13+int(b[13])];
+      mi=int(b[13]);
+      rb=g_ter.grid[13+mi];
     } else if(tt==7) rb=sqrtf(dot3(b+12,b+12));
     else if(tt==1 || tt==2 || tt==5) rb=b[12]+b[13];
     else { atomicOr(&s.unsupported,4); return; }
@@ -254,11 +300,29 @@ __device__ void terrain_round(S& s, int pair, int g, int e) {
 #endif
   {
     b=terrain_round_row(e,&tt);
-    rb=(tt==6 || tt==7) ? sqrtf(dot3(b+12,b+12)) : b[12]+b[13];
+    if(tt==6) {
+      mi=int((b-g_ter.meshes)/19);
+      rb=g_ter.grid[13+mi];
+    } else rb=tt==7 ? sqrtf(dot3(b+12,b+12)) : b[12]+b[13];
   }
   rb+=c_grbound[g];
   float dif[3]; for (int k=0;k<3;k++) dif[k]=s.gx[g][k]-b[k];
+  // Reject before decoding the slot quaternion or querying any support
+  // vertices. The bounds are in the compiled geom frame, not the source
+  // mesh frame. Allow for FP32 world translation and rotation roundoff.
+  float pad=0.f;
+  if(tt==6) {
+    pad=4e-6f*(1.f+rb+fmaxf(fabsf(b[0]),fmaxf(fabsf(b[1]),fabsf(b[2]))));
+    rb+=pad;
+  }
   if (dot3(dif,dif)>rb*rb) return;
+  if(tt==6) {
+    const float* limits=g_ter.grid+13+int(g_ter.grid[12])+6*mi;
+    float x[3]; mtv3(b+3,dif,x);
+    for(int k=0;k<3;k++) x[k]=fmaxf(0.f,fmaxf(limits[k]-x[k],x[k]-limits[k+3]));
+    float bound=c_grbound[g]+pad;
+    if(dot3(x,x)>bound*bound) return;
+  }
   // Distance to the finite cylinder or capsule core in its local frame.
   // The small allowance covers rotation and subtraction roundoff on long rungs.
   if (tt==2 || tt==5 || tt==7) {
@@ -380,16 +444,23 @@ def adjoint():
     if code.count(loop) != 1:
         raise RuntimeError('cylccd: missing pose tangent loop')
     code = code.replace(loop, '''const int first = robot_first ? 0 : 6;
-  for (int j0 = first; j0 < first + 6; j0 += CY_NT) {''')
-    # Four translations/rotations in the first pass, the last two in the second.
-    code = code.replace('k < CY_NT; k++', 'k < CY_NT && j0 + k < first + 6; k++')
+  // Sphere support uses only its center and radius. Skip the second
+  // DN replay entirely and return exact zeros for all three rotations.
+  const bool sphere = (robot_first ? t1 : t2) == 1;
+  const int end = first + (sphere ? 3 : 6);
+  if (sphere) for (int k = 3; k < 6; k++) gb[first + k] = 0.f;
+  for (int j0 = first; j0 < end; j0 += CY_NT) {''')
+    code = code.replace('k < CY_NT; k++', 'k < CY_NT && j0 + k < end; k++')
     code = re.sub(r'\bCY_([A-Z_0-9]+)', r'TCY_\1', code)
     return 'namespace terrain_ccd {\n' + code + '\n}\n' + ADJOINT
 
 
 ADJOINT = r'''
 struct RoundRec : terrain_ccd::CyRec {
-  terrain_ccd::SegmentHit hit;
+  union {
+    terrain_ccd::SegmentHit hit;
+    terrain_ccd::EllipsoidHit ellipsoid;
+  };
   __device__ RoundRec() { kind=-1; }
 };
 
@@ -440,6 +511,34 @@ __device__ int adj_terrain_round(int e, int slot, int gt, const float* sz, const
     // verified simplex/face. The second call only propagates the robot VJP.
     return adj_round_ccd(e,slot,gt,sz,p,q,tt,b,dist,pos,fr,nu,cot,gb,saved);
   }
+  if(tt==7) {
+    // Reuse the replay's selected feature, Newton solution and inverse for
+    // the VJP. A failed refinement leaves the original CCD contact intact.
+    terrain_ccd::EllipsoidHit local;
+    auto* hit=saved ? &saved->ellipsoid : &local;
+    if(saved && saved->kind==3) {
+      *dist=saved->dist;
+      for(int k=0;k<3;k++) pos[k]=saved->pos[k];
+      for(int k=0;k<9;k++) fr[k]=saved->fr[k];
+    } else {
+      hit->length=0.f;
+      terrain_round_contacts(gt,p,q,sz,e,o,hit);
+      if(o.n!=1 || o.slot[0]!=slot || !hit->length)
+        return adj_round_ccd(e,slot,gt,sz,p,q,tt,b,dist,pos,fr,nu,cot,gb,saved);
+      *dist=o.dist[0];
+      for(int k=0;k<3;k++) pos[k]=o.pos[0][k];
+      for(int k=0;k<9;k++) fr[k]=o.fr[0][k];
+      if(saved) {
+        saved->kind=3;
+        saved->dist=*dist;
+        for(int k=0;k<3;k++) saved->pos[k]=pos[k];
+        for(int k=0;k<9;k++) saved->fr[k]=fr[k];
+      }
+    }
+    if(cot) terrain_ccd::ellipsoid_vjp(*hit,p,q,b,*dist,fr,cot,gb);
+    *nu=__int_as_float(0x7f800000);
+    return (-.5f<fr[1] && fr[1]<.5f)?0:ADJ_BR_FRAME_Z;
+  }
   if(!analytic) terrain_round_contacts(gt,p,q,sz,e,o);
   int ci=-1; for(int i=0;i<o.n;i++) if(o.slot[i]==slot) ci=i;
   if(ci<0) return -1;
@@ -449,18 +548,6 @@ __device__ int adj_terrain_round(int e, int slot, int gt, const float* sz, const
   *nu=__int_as_float(0x7f800000);
   int br=(-.5f<fr[1] && fr[1]<.5f)?0:ADJ_BR_FRAME_Z;
   if(!cot || analytic) return br;
-  if(tt==7) {
-    float nb[3]; make_frame_vjp(fr,cot+4,nb);
-    bool solved=true;
-    for(int j=0;j<6;j++) {
-      terrain_ccd::D64 d,x[3],n[3];
-      if(!terrain_ccd::ellipsoid_feature(gt,p,q,sz,b,fr,pos,*dist,j,d,x,n)) {solved=false;break;}
-      double value=cot[0]*d.d;
-      for(int k=0;k<3;k++) value+=cot[k+1]*x[k].d+nb[k]*n[k].d;
-      gb[6+j]=float(value);
-    }
-    if(solved) return br;
-  }
   if((tt==1 || tt==2) && gt==3) {
     float R[9], axis[3]={b[5],b[8],b[11]}, nb[3];
     quat2mat(q,R); make_frame_vjp(fr,cot+4,nb);
@@ -485,7 +572,6 @@ __device__ int adj_terrain_round(int e, int slot, int gt, const float* sz, const
     }
     return br;
   }
-  if(tt==7) return adj_round_ccd(e,slot,gt,sz,p,q,tt,b,dist,pos,fr,nu,cot,gb,saved);
   // The engine orders sphere-capsule with the sphere first.
   float out[12], dd, pp[3], ff[9];
   if(gt==1) {
@@ -538,6 +624,7 @@ CAPSULE_CALL = 'if(tt==1 || tt==2) { terrain_capsule_contacts(gt,p,q,sz,b,o); re
 
 
 SINK = r'''
+using ::t_fabs; using ::t_sqrt; using ::t_fmin; using ::t_fmax;
 struct RoundSink {
   int n, unsupported;
   int slot[8]; float dist[8], pos[8][3], fr[8][9];
@@ -552,25 +639,6 @@ __device__ bool add_contact(RoundSink& o, int pair, int slot, float dist, const 
 __device__ void flag_unsupported(RoundSink& o,int bits) {o.unsupported|=bits;}
 '''
 
-
-def double_dual():
-    """Double arithmetic for ellipsoid features and their directional derivatives."""
-    from nablaengine.dual import DUAL_DEVICE
-    body = DUAL_DEVICE[DUAL_DEVICE.index('struct D1'):DUAL_DEVICE.index('// the math')]
-    body = body.replace('D1', 'D64').replace('float', 'double')
-    for a,b in [('__fadd_rn','__dadd_rn'),('__fsub_rn','__dsub_rn'),('__fmul_rn','__dmul_rn'),('__fdiv_rn','__ddiv_rn')]:
-        body=body.replace(a,b)
-    for divisor in ("b.v", "b"):
-        pattern = f"return D64(__ddiv_rn(a.v, {divisor})"
-        body = body.replace(pattern, f"if ({divisor} == 0.) return D64(0.); " + pattern)
-    body = body.replace("return D64(__ddiv_rn(a, b.v)", "if (b.v == 0.) return D64(0.); return D64(__ddiv_rn(a, b.v)")
-    return body + r'''
-using ::t_fabs; using ::t_sqrt; using ::t_fmin; using ::t_fmax;
-__device__ D64 t_fabs(D64 a) {return a.v<0?-a:a;}
-__device__ D64 t_sqrt(D64 a) {double r=sqrt(fmax(0.,a.v));return D64(r,r>0?.5*a.d/r:0.);}
-__device__ D64 t_fmin(D64 a,D64 b) {return b.v<a.v?b:a;}
-__device__ D64 t_fmax(D64 a,D64 b) {return b.v>a.v?b:a;}
-'''
 
 CYL_ANALYTIC = r'''
 // Work relative to the cylinder, so a distant world origin does not enter

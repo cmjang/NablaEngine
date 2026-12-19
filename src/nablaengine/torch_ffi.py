@@ -300,7 +300,9 @@ def _stale(js, arch):
     meta = json.loads(js.read_text())
     if meta.get("artifact_version") != ARTIFACT_VERSION:
         return f"artifact version {meta.get('artifact_version')}, this module reads {ARTIFACT_VERSION}"
-    if meta.get("terrain") and meta.get("terrain_abi") != TERRAIN_ABI:
+    # The v5 uploader supplies the entire v4 prefix. Older runtimes must
+    # reject v5 kernels because they would omit the mesh bounds suffix.
+    if meta.get("terrain") and meta.get("terrain_abi") not in (4, TERRAIN_ABI):
         return "terrain device ABI changed: rebuild the terrain artifact"
     if meta["arch"] != arch:
         return f"built for {meta['arch']}, the GPU is {arch}"

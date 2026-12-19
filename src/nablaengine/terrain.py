@@ -8,7 +8,7 @@ from nablaengine.g1_engine.mesh_tables import MESH_LAYOUT, mesh_tables
 from nablaengine.mesh_decomposition import decompose_mesh, mesh_arrays
 
 # Shared by both CUDA uploaders and the generated TerrainPtrs declaration.
-TERRAIN_ABI = 4
+TERRAIN_ABI = 5  # adds local mesh bounds after the ABI 4 grid prefix
 MESH_CAPACITY = 64  # per polygon / vertex fan, not the size of a hull
 DEVICE_ORDER = ("boxes", "hf_head", "hf_int", "hf_data", "grid", "cell_start", "cell_items", "elem_cell",
                 "capsules", "cylinders", "material", "spheres", "ellipsoids", "meshes",
@@ -681,11 +681,18 @@ def device_pack(terrain, cell=1.0):
     packed = terrain.pack(cell)
     # Mesh IDs address c_gmesh, including templates without a static instance.
     # Bound around the compiled local origin, even for asymmetric hulls.
-    radii = [np.linalg.norm(terrain._vertices(i), axis=1).max() for i in range(len(packed["c_mvadr"]))]
+    # Use the same support set as CCD (including MuJoCo's reduced hulls).
+    # geom_size alone loses the offset of an asymmetric local AABB.
+    vertices = [terrain._vertices(i) for i in range(len(packed["c_mvadr"]))]
+    radii = np.asarray([np.linalg.norm(v, axis=1).max() for v in vertices])
+    bounds = np.asarray([np.concatenate((v.min(0), v.max(0))) for v in vertices])
     ids = packed["c_gmesh"]
     if len(ids) > 2**24 or np.any(ids < 0) or np.any(ids >= len(radii)):
         raise ValueError("Invalid terrain mesh template indices")
-    packed["grid"] = np.r_[packed["grid"][:6], terrain.counts[1:], len(ids), np.asarray(radii)[ids]].astype(np.float32)
+    # Append six words per template after the ABI 4 radii so older artifacts
+    # can still read the same prefix. Both static instances and slots index ids.
+    packed["grid"] = np.r_[packed["grid"][:6], terrain.counts[1:], len(ids),
+                           radii[ids], bounds[ids].ravel()].astype(np.float32)
     for name in ("capsules", "cylinders", "spheres", "ellipsoids", "meshes"):
         rows = packed[name]
         if name == "spheres":

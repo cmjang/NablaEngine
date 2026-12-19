@@ -88,7 +88,10 @@ def main():
         box[w, :3] = (x[0], x[1], lo + DEPTH - HALF[2])
         box[w, 3:12] = np.eye(3).ravel()
         box[w, 12:15] = HALF
-    f = lambda k: jnp.asarray(np.ascontiguousarray(r[k][:B], np.float32))
+
+    def f(k):
+        return jnp.asarray(np.ascontiguousarray(r[k][:B], np.float32))
+
     fr = f("friction") if "friction" in r else jnp.ones(B, jnp.float32)
     rng = np.random.default_rng(7)
     cq = jnp.asarray(rng.standard_normal((B, m0.nq)).astype(np.float32))
@@ -144,7 +147,12 @@ def main():
         return res
 
     if a.variant:
-        t = box[:, :3] - np.array([0.0, 0.0, -5.0], np.float32)
+        # The fixture adds the translation to its exported pose in FP32.
+        # Give the slot that same rounded position: subtracting and adding
+        # five metres can move a grazing contact across a feature boundary.
+        origin = mf.geom("crate").pos.astype(np.float32)
+        t = box[:, :3] - origin
+        box[:, :3] = origin + t
         args = {"fix_slot": (mf, 0, t, None), "ref_slot": (m0, 1, None, box),
                 "fix_offset": (mf, 1, np.zeros((B, 3), np.float32), box)}[a.variant]
         np.savez(a.dump, **run(*args))
