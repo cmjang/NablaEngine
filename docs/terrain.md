@@ -41,7 +41,7 @@ pairs ([engines.md](engines.md)). Materials, sand and moving object slots are fo
 | `mode` | `"analytic"` | heightfield contacts: `"analytic"` or `"native"` |
 | `cap_points` | `3` | heightfield sample points per capsule (analytic mode) |
 | `maxcon` | the model's | contact capacity per world; worlds beyond it are flagged and counted |
-| `objects` | `0` | per-world kinematic box slots, posed through `com` ([sensors.md](sensors.md)) |
+| `objects` | `0` | per-world kinematic collision slots, posed through `com` |
 | `object_velocity` | `False` | forest engine: slot velocities (moving platforms, belts) |
 | `object_material` | `False` | forest engine: a contact material per slot and world |
 | `terrain_material` | `False` | forest engine: a material per terrain element |
@@ -65,6 +65,50 @@ cfg = T.TerrainConfig(geoms=[n for n in body if n != "head_collision"])   # 32 g
 
 `set_terrain(ter, cell=1.0)` builds a uniform 2-D grid of `cell`-metre cells for the broad phase. Contacts are sorted
 by pair, terrain element and contact index, so results depend only on the contact set.
+
+## Kinematic collision slots
+
+Set `TerrainConfig(objects=K)` at build time. Each world can choose a different shape for each
+slot on every step. The position is in world coordinates and the rotation maps local axes to
+world axes. Capsule and cylinder axes are local Z. Their half lengths exclude any rounded ends.
+
+```python
+import numpy as np
+from nablaengine import terrain as T, torch_ffi
+
+cfg = T.TerrainConfig(geoms="body", objects=6, object_velocity=True, object_material=True)
+torch_ffi.init(model=m, foot_pairs=foot_pairs, terrain=cfg)
+# hull_model is a compiled MjModel. geom_ids lists its mesh geoms in the desired slot library order.
+torch_ffi.set_terrain(T.Terrain.mesh_templates(hull_model, geom_ids))
+
+R = np.eye(3)
+objects = np.stack([
+    T.box_object([0, 0, 0], R, [.2, .1, .05]),
+    T.capsule_object([1, 0, 0], R, .1, .2),
+    T.cylinder_object([2, 0, 0], R, .1, .2),
+    T.sphere_object([3, 0, 0], R, .1),
+    T.ellipsoid_object([4, 0, 0], R, [.2, .1, .15]),
+    T.mesh_object([5, 0, 0], R, mesh_id=0),
+])[None]
+velocities = np.tile(T.slot_velocity(v=[.1, 0, 0], w=[0, 0, .2]), (1, 6, 1))
+materials = np.tile(T.slot_material(friction=.8), (1, 6, 1))
+com = T.pack_com(np.zeros((1, 3), np.float32), objects, velocities, materials)
+```
+
+Use `T.absent_object()` to clear a slot. The 15-float slot layout keeps legacy box records
+unchanged. The last three words encode shape and dimensions. Use the constructors when changing
+shape and update the first 12 words to change pose. Motion and material arrays follow all the
+slots. Supply them only when their corresponding options are enabled. The forest adjoint returns
+gradients for those arrays. The contact table identifies slot `i` by `T.OBJ_E0 + i`.
+
+`Terrain.mesh_templates` uploads the hulls without placing any static geoms. A terrain built by
+`Terrain.from_model` can also reuse the mesh at `terrain.meshes[i]` with `mesh_id=i`. Pose the
+**compiled** mesh frame, including MuJoCo's centering and rotation, as in `d.geom_xpos[g]` and
+`d.geom_xmat[g]`. For a convex decomposition, transform each hull by the same body motion and
+assign one slot per hull. At each step supply the velocity at each hull center
+`v_body + np.cross(w, p_hull - p_body)` and the common world angular velocity. The engine advances
+each slot independently within the step. For exact rigid motion of offset hulls under rotation,
+refresh their poses and velocities every physics substep.
 
 ## Contacts
 

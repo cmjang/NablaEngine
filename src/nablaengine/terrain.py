@@ -1,4 +1,4 @@
-"""Terrain for the engine: static primitives and heightfields shared by every world."""
+"""Terrain for the engine: shared static geometry and per-world kinematic slots."""
 from dataclasses import dataclass, field, fields
 
 import mujoco
@@ -7,7 +7,7 @@ import numpy as np
 from nablaengine.g1_engine.mesh_tables import MESH_LAYOUT, mesh_tables
 
 # Shared by both CUDA uploaders and the generated TerrainPtrs declaration.
-TERRAIN_ABI = 3
+TERRAIN_ABI = 4
 MESH_CAPACITY = 64  # per polygon / vertex fan, not the size of a hull
 DEVICE_ORDER = ("boxes", "hf_head", "hf_int", "hf_data", "grid", "cell_start", "cell_items", "elem_cell",
                 "capsules", "cylinders", "material", "spheres", "ellipsoids", "meshes",
@@ -105,10 +105,62 @@ def sand_fields(k=1.0, s_max=0.0, yield_force=0.0, rate=0.0):
     return v.astype(np.float32)
 
 
+# Slot size encoding (terrain_native.terrain_object_type). Keep every legacy
+# box and the motion/material offsets unchanged. A negative last word tags
+# shapes with <= 2 parameters. Ellipsoids need three, so negate radius y.
+def _object(pos, rot, size):
+    return np.concatenate([np.asarray(pos, np.float32).reshape(3), np.asarray(rot, np.float32).reshape(9),
+                           np.asarray(size, np.float32).reshape(3)])
+
+
 def box_object(pos, rot, half):
-    """One object slot (OBJ_WORDS,) from a position, a rotation matrix (3, 3) and half sizes (NumPy)."""
-    return np.concatenate([np.asarray(pos, np.float32), np.asarray(rot, np.float32).reshape(9),
-                           np.asarray(half, np.float32)])
+    """One slot from a position, a rotation matrix (3, 3) and half sizes (NumPy)."""
+    return _object(pos, rot, half)
+
+
+def _round_object(pos, rot, radius, half_length, kind):
+    if not (np.isfinite(radius) and radius > 0 and np.isfinite(half_length) and half_length >= 0):
+        raise ValueError("Expected finite positive radius and nonnegative half_length")
+    return _object(pos, rot, (radius, half_length, -kind))
+
+
+def sphere_object(pos, rot, radius):
+    """Sphere slot. Rotation sets the local frame for surface motion."""
+    return _round_object(pos, rot, radius, 0, 1)
+
+
+def capsule_object(pos, rot, radius, half_length):
+    """Capsule slot along local Z. half_length excludes the hemispheres."""
+    return _round_object(pos, rot, radius, half_length, 2)
+
+
+def cylinder_object(pos, rot, radius, half_length):
+    """Cylinder slot along local Z."""
+    return _round_object(pos, rot, radius, half_length, 5)
+
+
+def ellipsoid_object(pos, rot, radii):
+    """Ellipsoid slot with local X, Y and Z radii."""
+    r = np.asarray(radii, np.float32).reshape(3)
+    if not (np.isfinite(r).all() and (r > 0).all()):
+        raise ValueError("Expected three finite positive radii")
+    return _object(pos, rot, (r[0], -r[1], r[2]))
+
+
+def mesh_object(pos, rot, mesh_id):
+    """Convex hull at the compiled geom pose, indexed in Terrain.mesh_data["c_gmesh"].
+
+    Use Terrain.mesh_templates or reuse a static mesh by its index in Terrain.meshes.
+    For decomposed bodies, supply one slot per hull at its own world pose.
+    """
+    if not isinstance(mesh_id, (int, np.integer)) or not 0 <= mesh_id < 2**24:
+        raise ValueError("mesh_id must be a nonnegative integer below 2**24")
+    return _object(pos, rot, (1, mesh_id, -6))
+
+
+def absent_object():
+    """An inactive slot, compatible with zero-filled legacy box arrays."""
+    return np.zeros(OBJ_WORDS, np.float32)
 
 
 @dataclass
@@ -120,9 +172,9 @@ class TerrainConfig:
     cap_points: heightfield samples per capsule; mode: heightfield contacts, "analytic"
     (sample points against the triangle below) or "native" (MuJoCo's prisms, each measured
     exactly, at most 4 contacts per geom and heightfield: step.py, TERRAIN_HF_NATIVE); maxcon: contact capacity per
-    world (None: the model's, step.maxcon); objects: per-world box slots (OBJ_WORDS floats each: pos, rot row major, half
-    sizes; half size 0 = absent) given with each step after the COM offset, com (B, 3 + OBJ_WORDS objects): kinematic
-    obstacles / targets whose poses the caller sets per world at any step (no recompilation), colliding with the same
+    world (None: the model's, step.maxcon); objects: per-world kinematic slots (OBJ_WORDS floats each: pos, rot row major,
+    encoded size, see the *_object helpers, zero = absent) given with each step after the COM offset. The caller sets
+    their poses and shapes per world at any step (no recompilation). They collide with the same
     robot geoms as the terrain (pack_com); object_velocity (forest engine): each slot also has motion words
     (OBJ_VEL_WORDS, pack_com's velocities, slot_velocity): v, w the slot's rigid velocity (world frame, v at its
     position), s a surface velocity in the slot's frame, a, al the rigid motion's accelerations, sd the rate of s.
@@ -244,13 +296,29 @@ class Terrain:
         """Terrain constructor arguments for selected compiled convex mesh instances."""
         if not len(geoms):
             return {}
+        return dict(meshes=np.column_stack((d.geom_xpos[geoms], d.geom_xmat[geoms], m.geom_size[geoms])),
+                    mesh_data=Terrain.mesh_templates(m, geoms).mesh_data)
+
+    @staticmethod
+    def mesh_templates(m, geoms):
+        """Build a template-only terrain from compiled mesh geom IDs, in mesh_id order.
+
+        Mesh vertices are in MuJoCo's compiled local frame. Use geom_xpos and
+        geom_xmat for the corresponding world pose, including asset centering.
+        No instances enter the static grid. Repeated assets share hull data.
+        """
+        geoms = np.asarray(geoms).reshape(-1)
+        if not len(geoms):
+            return Terrain()
+        if (geoms.dtype.kind not in "iu" or np.any(geoms < 0) or np.any(geoms >= m.ngeom)
+                or np.any(m.geom_type[geoms] != mujoco.mjtGeom.mjGEOM_MESH)):
+            raise ValueError("mesh_templates expects mesh geom IDs")
         tables = mesh_tables(m, geoms)
         arrays = {key: np.asarray(tables["arrays"][key], np.int32 if kind == "i" else np.float32)
                   for key, kind, _ in MESH_LAYOUT}
         if np.any(arrays["c_mpnum"] <= 0):
             raise ValueError("Terrain meshes need compiled convex hull polygons")
-        return dict(meshes=np.column_stack((d.geom_xpos[geoms], d.geom_xmat[geoms], m.geom_size[geoms])),
-                    mesh_data=arrays)
+        return Terrain(mesh_data=arrays)
 
     def _vertices(self, asset):
         t = self.mesh_data
@@ -452,7 +520,7 @@ class Terrain:
         """
         if not np.isfinite(cell) or cell <= 0:
             raise ValueError("Terrain.pack: cell must be finite and positive")
-        if len(self.meshes) != len(self.mesh_data.get("c_gmesh", ())):
+        if len(self.meshes) > len(self.mesh_data.get("c_gmesh", ())):
             raise ValueError("Terrain.meshes must have one c_gmesh index per instance")
         for key in ("c_mpvnum", "c_mpmnum"):
             if max(self.mesh_data.get(key, ()), default=0) > MESH_CAPACITY:
@@ -549,12 +617,18 @@ def robot_terrain_geoms(m, foot_pairs, which):
 
 
 def device_pack(terrain, cell=1.0):
-    """Device ABI: twelve grid words and primitive rows with cached wxyz quaternions.
+    """Device ABI: grid header, mesh template count and bounds, and rows with cached wxyz quaternions.
 
     The public pack/serialization format remains compatible with legacy terrain.
     """
     packed = terrain.pack(cell)
-    packed["grid"] = np.r_[packed["grid"][:6], terrain.counts[1:]].astype(np.float32)
+    # Mesh IDs address c_gmesh, including templates without a static instance.
+    # Bound around the compiled local origin, even for asymmetric hulls.
+    radii = [np.linalg.norm(terrain._vertices(i), axis=1).max() for i in range(len(packed["c_mvadr"]))]
+    ids = packed["c_gmesh"]
+    if len(ids) > 2**24 or np.any(ids < 0) or np.any(ids >= len(radii)):
+        raise ValueError("Invalid terrain mesh template indices")
+    packed["grid"] = np.r_[packed["grid"][:6], terrain.counts[1:], len(ids), np.asarray(radii)[ids]].astype(np.float32)
     for name in ("capsules", "cylinders", "spheres", "ellipsoids", "meshes"):
         rows = packed[name]
         if name == "spheres":

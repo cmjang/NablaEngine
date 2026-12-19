@@ -680,7 +680,7 @@ def tree_coop_dispatch(robot, terrain):
 """
     else:
         body += "  return 0.f;\n"
-    head = ("#define CB_TER_BOX(e) ((e) < (g_ter.grid ? int(g_ter.grid[5]) : 0) || (e) >= OBJ_E0)  // (adj_terrain_geom's box)\n"
+    head = ("#define CB_TER_BOX(e) terrain_is_box(e)  // (adj_terrain_geom's box)\n"
             if terrain else "")
     return (head + "#define CB_COOP_PAIR(pair, slot) (" + " || ".join(conds) + ")  // (model_hooks.tree_coop_dispatch)\n"
             "#define CB_COOP_WIDE(pair, slot) ((pair) < NPAIR)  // (both geoms' 12 directions; terrain: the capsule's 6)\n"

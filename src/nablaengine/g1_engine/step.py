@@ -3511,7 +3511,12 @@ template <class S>
 __device__ void collide_terrain(S& s, int lane) {
 #if TERRAIN_NOBJ > 0
   for (int t = lane; t < NTG * TERRAIN_NOBJ; t += 32)  // the world's objects (one geom-object pair per lane)
-    terrain_box(s, NPAIR + t / TERRAIN_NOBJ, PG2(NPAIR + t / TERRAIN_NOBJ), OBJ_E0 + t % TERRAIN_NOBJ);
+  {
+    const int pair = NPAIR + t / TERRAIN_NOBJ, e = OBJ_E0 + t % TERRAIN_NOBJ;
+    if (!(ter_box(e)[12] > 0.f)) continue;
+    if (terrain_is_box(e)) terrain_box(s, pair, PG2(pair), e);
+    else terrain_round(s, pair, PG2(pair), e);
+  }
 #endif
   if (g_ter.grid == nullptr) return;
   const float x0 = g_ter.grid[0], y0 = g_ter.grid[1], ic = g_ter.grid[2];

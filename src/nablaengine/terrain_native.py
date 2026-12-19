@@ -1,4 +1,4 @@
-"""Static round terrain contacts, sharing the engine's primitive and convex routines."""
+"""Static and kinematic terrain contacts, sharing the engine's primitive and convex routines."""
 import re
 
 
@@ -124,8 +124,49 @@ __device__ const float* terrain_round_row(int e, int* type) {
   if (i < int(g_ter.grid[10])) { *type=7; return g_ter.ellipsoids+19*i; }
   *type=6; return g_ter.meshes+19*(i-int(g_ter.grid[10]));
 }
-__device__ int terrain_mesh_index(int type, const float* b) {
-  return type == 6 ? int((b-g_ter.meshes)/19) : 0;
+// Slot size encoding in terrain.py. Positive half extents retain the box ABI.
+__device__ int terrain_object_type(const float* o) {
+  return o[14]<0.f ? int(-o[14]) : (o[13]<0.f ? 7 : 3);
+}
+__device__ bool terrain_is_box(int e) {
+  return e>=OBJ_E0 ? terrain_object_type(ter_box(e))==3 : g_ter.grid && e<int(g_ter.grid[5]);
+}
+// Recover the quaternion from the current substep matrix. Select the largest
+// component to keep the conversion stable through half turns.
+__device__ void terrain_quat(const float* R, float* q) {
+  const float trace=R[0]+R[4]+R[8];
+  int i=R[0]>R[4]?0:1;
+  if(R[8]>R[4*i]) i=2;
+  if(trace>R[4*i]) {
+    q[0]=1.f+trace; q[1]=R[7]-R[5]; q[2]=R[2]-R[6]; q[3]=R[3]-R[1];
+  } else {
+    int j=(i+1)%3, k=(i+2)%3;
+    q[0]=R[3*k+j]-R[3*j+k];
+    q[1+i]=1.f+2.f*R[4*i]-trace;
+    q[1+j]=R[3*i+j]+R[3*j+i];
+    q[1+k]=R[3*i+k]+R[3*k+i];
+  }
+  float inv=rsqrtf(q[0]*q[0]+dot3(q+1,q+1));
+  for(int k=0;k<4;k++) q[k]*=inv;
+}
+// Decode only candidate slots. Static rows already include a cached quaternion.
+__device__ const float* terrain_contact_row(int e, int* type, float* row) {
+#if TERRAIN_NOBJ > 0
+  if(e>=OBJ_E0) {
+    const float* o=ter_box(e);
+    *type=terrain_object_type(o);
+    for(int i=0;i<13;i++) row[i]=o[i];
+    row[13]=fabsf(o[13]);
+    row[14]=*type==7 ? o[14] : 0.f;
+    if(*type==6) { row[12]=g_ter.grid[13+int(o[13])]; row[13]=0.f; }
+    terrain_quat(row+3,row+15);
+    return row;
+  }
+#endif
+  return terrain_round_row(e,type);
+}
+__device__ int terrain_mesh_index(int e, const float* b) {
+  return e>=OBJ_E0 ? int(ter_box(e)[13]) : int((b-g_ter.meshes)/19);
 }
 // MuJoCo orders sphere and capsule before ellipsoid/cylinder, box before mesh.
 __device__ bool terrain_flip(int gt, int tt) {
@@ -133,7 +174,7 @@ __device__ bool terrain_flip(int gt, int tt) {
 }
 __device__ void terrain_round_contacts(int gt, const float* p, const float* q, const float* sz,
                                       int e, terrain_ccd::RoundSink& o) {
-  int tt; const float* b = terrain_round_row(e, &tt);
+  int tt; float row[19]; const float* b=terrain_contact_row(e,&tt,row);
   if(gt==2 && sz[1]<=1e-12f)gt=1;
   o.n = 0; o.unsupported = 0;
   @@CAPSULE@@
@@ -160,7 +201,7 @@ __device__ void terrain_round_contacts(int gt, const float* p, const float* q, c
     }
   }
   const bool flip = terrain_flip(gt,tt);
-  int mi=terrain_mesh_index(tt,b);
+  int mi=tt==6 ? terrain_mesh_index(e,b) : 0;
   if (flip) terrain_ccd::cyc_pair_r(gt, 0, p, q, sz, tt, mi, b, b+15, b+12, o);
   else terrain_ccd::cyc_pair_r(tt, mi, b, b+15, b+12, gt, 0, p, q, sz, o);
   if (flip) for (int i=0;i<o.n;i++) {
@@ -179,10 +220,30 @@ __device__ void terrain_round_contacts(int gt, const float* p, const float* q, c
 }
 template<class S>
 __device__ void terrain_round(S& s, int pair, int g, int e) {
-  int tt; const float* b = terrain_round_row(e, &tt);
+  int tt;
+  const float* b;
+  float rb;
+#if TERRAIN_NOBJ > 0
+  if(e>=OBJ_E0) {
+    b=ter_box(e);
+    tt=terrain_object_type(b);
+    if(tt==6) {
+      // Validate before any template access, including when no terrain is uploaded.
+      if(!g_ter.grid || !(b[13]>=0.f && b[13]<g_ter.grid[12]) || b[13]!=floorf(b[13])) {
+        atomicOr(&s.unsupported,4); return;
+      }
+      rb=g_ter.grid[13+int(b[13])];
+    } else if(tt==7) rb=sqrtf(dot3(b+12,b+12));
+    else if(tt==1 || tt==2 || tt==5) rb=b[12]+b[13];
+    else { atomicOr(&s.unsupported,4); return; }
+  } else
+#endif
+  {
+    b=terrain_round_row(e,&tt);
+    rb=(tt==6 || tt==7) ? sqrtf(dot3(b+12,b+12)) : b[12]+b[13];
+  }
+  rb+=c_grbound[g];
   float dif[3]; for (int k=0;k<3;k++) dif[k]=s.gx[g][k]-b[k];
-  float rb=c_grbound[g]+b[12]+b[13];
-  if (tt==6 || tt==7) rb=c_grbound[g]+sqrtf(dot3(b+12,b+12));
   if (dot3(dif,dif)>rb*rb) return;
   terrain_ccd::RoundSink o;
   terrain_round_contacts(c_gtype[g], s.gx[g], s.gq[g], c_gsize+3*g, e, o);
@@ -197,7 +258,7 @@ __device__ float terrain_round_ray(int e, const float* p, const float* v, float*
   mtv3(b+3,delta,x); mtv3(b+3,v,d);
   if (tt==6) {
     // Clip the ray to the outward half-spaces of the collision hull.
-    int m=g_ter.c_gmesh[terrain_mesh_index(tt,b)], pa=g_ter.c_mpadr[m];
+    int m=g_ter.c_gmesh[terrain_mesh_index(e,b)], pa=g_ter.c_mpadr[m];
     float lo=-1e30f, hi=1e30f;
     int enter=-1, leave=-1;
     for(int i=pa; i<pa+g_ter.c_mpnum[m]; i++) {
@@ -267,8 +328,9 @@ __device__ float terrain_round_ray(int e, const float* p, const float* v, float*
 
 def adjoint():
     from nablaengine.g1_engine import cylccd
-    code = cylccd.ADJ_FN.replace('const int g1 = (int)(s1 - c_gsize) / 3, g2 = (int)(s2 - c_gsize) / 3;',
-                                 'const int g1 = t1 == 6 ? terrain_mesh_index(6, p1) : 0, g2 = t2 == 6 ? terrain_mesh_index(6, p2) : 0;')
+    code = cylccd.ADJ_FN.replace('int cyc_adj(int t1,', 'int cyc_adj(int e, int t1,')
+    code = code.replace('const int g1 = (int)(s1 - c_gsize) / 3, g2 = (int)(s2 - c_gsize) / 3;',
+                                 'const int g1 = t1 == 6 ? terrain_mesh_index(e, p1) : 0, g2 = t2 == 6 ? terrain_mesh_index(e, p2) : 0;')
     code = code.replace('CSink', 'RoundSink').replace('D1', 'D64')
     code = re.sub(r'\bCY_([A-Z_0-9]+)', r'TCY_\1', code)
     return 'namespace terrain_ccd {\n' + code + '\n}\n' + ADJOINT
@@ -278,7 +340,7 @@ ADJOINT = r'''
 __device__ int adj_terrain_round(int e, int slot, int gt, const float* sz, const float* p,
                                 const float* q, float* dist, float* pos, float* fr,
                                 float* nu, const float* cot, float* gb) {
-  int tt; const float* b=terrain_round_row(e,&tt);
+  int tt; float row[19]; const float* b=terrain_contact_row(e,&tt,row);
   if(gt==2 && sz[1]<=1e-12f)gt=1;
   terrain_ccd::RoundSink o; terrain_round_contacts(gt,p,q,sz,e,o);
   int ci=-1; for(int i=0;i<o.n;i++) if(o.slot[i]==slot) ci=i;
@@ -358,13 +420,13 @@ __device__ int adj_terrain_round(int e, int slot, int gt, const float* sz, const
     if(tt==2) adj_contact_geom(gt,tt,slot,p,q,sz,b,b+15,b+12,&dd,pp,ff,nu,cc,out);
     else
 #endif
-    terrain_ccd::cyc_adj(gt,p,q,sz,tt,b,b+15,b+12,slot,cc,out,&dd,pp,ff,nullptr);
+    terrain_ccd::cyc_adj(e,gt,p,q,sz,tt,b,b+15,b+12,slot,cc,out,&dd,pp,ff,nullptr);
   } else {
 #if TERRAIN_FOREST_CAPSULE
     if(tt==2) adj_contact_geom(tt,gt,slot,b,b+15,b+12,p,q,sz,&dd,pp,ff,nu,cc,out);
     else
 #endif
-    terrain_ccd::cyc_adj(tt,b,b+15,b+12,gt,p,q,sz,slot,cc,out,&dd,pp,ff,nullptr);
+    terrain_ccd::cyc_adj(e,tt,b,b+15,b+12,gt,p,q,sz,slot,cc,out,&dd,pp,ff,nullptr);
   }
   for(int k=0;k<6;k++) gb[6+k]=out[(flip?0:6)+k];
   return br;
