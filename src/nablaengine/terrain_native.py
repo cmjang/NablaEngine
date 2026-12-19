@@ -333,8 +333,17 @@ __device__ float terrain_round_ray(int e, const float* p, const float* v, float*
   }
   float r=b[12], h=b[13], A=d[0]*d[0]+d[1]*d[1], B=x[0]*d[0]+x[1]*d[1];
   float C=x[0]*x[0]+x[1]*x[1]-r*r, disc=B*B-A*C;
-  if(A>1e-20f && disc>=0.f) for(int sign=-1;sign<=1;sign+=2) {
-    float t=(-B+sign*sqrtf(disc))/A, z=x[2]+t*d[2];
+  if(tt==5) {
+    // A parallel ray outside the radial slab cannot hit. Warp's BVH
+    // rejects these before the cancellation-prone quadratic on thin rungs.
+    if((d[0]==0.f && fabsf(x[0])>r) || (d[1]==0.f && fabsf(x[1])>r)) return -1.f;
+    // Match Warp ray_cylinder / _ray_quad rounding near tangency. Contracting
+    // the other product changes which side of a silhouette the ray hits.
+    C=__fmaf_rn(x[0],x[0],__fmul_rn(x[1],x[1]))-__fmul_rn(r,r);
+    disc=__fmaf_rn(B,B,-__fmul_rn(A,C));
+  }
+  if(A>1e-20f && disc>=(tt==5 ? 1e-15f : 0.f)) for(int sign=-1;sign<=1;sign+=2) {
+    float t=(-B+sign*sqrtf(disc))*(1.f/A), z=x[2]+t*d[2];
     if(t>=0.f && fabsf(z)<=h && (best<0.f || t<best)) {
       best=t; bn[0]=(x[0]+t*d[0])/r; bn[1]=(x[1]+t*d[1])/r; bn[2]=0.f;
     }

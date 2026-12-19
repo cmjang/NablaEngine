@@ -144,7 +144,7 @@ HESSIAN = r"""
 // the cone relaxation's row coefficients of one contact (one lane per contact): replay (the forward's dist, point,
 // frame), impedance and x_e as adj_contact_one; cw = p (0-2), frame (3-11), c_e = (w_e - z_e) D_e of rows 0-5 (12-17;
 // 0 for rows past nr)
-__device__ __forceinline__ void sur_contact_coef(const Adj& s, int pair, int slot, unsigned zone, int nr, float* cw) {
+__device__ __forceinline__ void sur_contact_coef(const Adj& s, int c, int pair, int slot, unsigned zone, int nr, float* cw) {
   const int g1 = PG1(pair), g2 = PG2(pair), b1 = c_gbody[g1], b2 = c_gbody[g2], dim = PDIM(pair);
   float d, p[3], fr[9], nu;
   adj_pair_geom(pair, slot, s.sgx, s.sgq, &d, p, fr, &nu, nullptr, nullptr@MVID@);
@@ -272,7 +272,7 @@ __device__ __noinline__ void adj_sur_hessian(Adj& s, int lane) {
       unsigned long long zz = s.zone[w];
       if (w + 1 < (NEFC + 31) / 32) zz |= (unsigned long long)s.zone[w + 1] << 32;
       const unsigned zone = (unsigned)(zz >> (r0x & 31)) & ((1u << nr) - 1u);
-      sur_contact_coef(s, pair, slot, zone, nr, cw);
+      sur_contact_coef(s, c, pair, slot, zone, nr, cw);
       cb = c_gbody[PG1(pair)] | c_gbody[PG2(pair)] << 8 | dim << 16;
     }
 #pragma unroll 1
@@ -477,11 +477,15 @@ def apply(src, m, params=None):
     src = _rep(src, *cu)
     if params:
         src = _params(src, m, params)
-    mt = re.search(r"  float d, p\[3\], fr\[9\], nu;\n((?:  [^\n]*;[^\n]*\n)*?)  const int br = adj_pair_geom\(pair, slot, "
+    mt = re.search(r"  float d, p\[3\], fr\[9\], nu;\n((?:  [^\n]*;[^\n]*\n)*?)  const int br = (adj_pair_geom(?:_aux)?\(pair, slot, (?:s\.taux\[c\], )?)"
                    r"s\.gx, s\.gq, &d, p, fr, &nu, nullptr, nullptr([^)]*)\);\n", src)
     assert mt, "surrogate: adj_contact_one's replay call"
     from nablaengine.forest_engine import adjoint
-    hess = HESSIAN.replace("@MVID@", mt.group(2)).replace("@ROW0@", adjoint.contact_row_line(src))
+    hess = HESSIAN.replace("@MVID@", mt.group(3)).replace("@ROW0@", adjoint.contact_row_line(src))
+    # Replay the same terrain element and native heightfield candidate as adj_contacts.
+    if "s.telem[" in src:
+        from nablaengine.forest_engine import terrain
+        hess = _rep(hess, *terrain.ADJ_TERRAIN_SLOT)
     if params:
         from nablaengine.g1_engine import world_params as G
         hess = _rep(hess, G.FOOT[2][0], G.FOOT[2][1])
@@ -492,6 +496,7 @@ def apply(src, m, params=None):
                         "const float musj = dm == 4 ? (PFOOT(pj) ? s.musw : PMUS(pj)) : 0.f;")
     hess = hess.replace("  float d, p[3], fr[9], nu;\n  adj_pair_geom(", "  float d, p[3], fr[9], nu;\n" + mt.group(1)
                         + "  adj_pair_geom(")
+    hess = _rep(hess, "adj_pair_geom(pair, slot, ", mt.group(2))
     src = _rep(src, HESSIAN_ANCHOR, hess + HESSIAN_ANCHOR)
     src = _rep(src, *KERNEL_SIG)
     src = _rep(src, *KERNEL_INIT)

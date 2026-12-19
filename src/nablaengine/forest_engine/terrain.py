@@ -907,6 +907,13 @@ def object_hooks(src, hooks, terrain, m=None):
     return src
 
 
+ADJ_TERRAIN_SLOT = (
+    """    const int pair = e & 0xFFFFu, slot = e >> 16, dim = on ? PDIM(pair) : 0;""",
+    """    const unsigned x = on ? (s.telem[c >> 1] >> (16 * (c & 1))) & 0xFFFFu : 0u;  // (terrain: the element)
+    const int pair = e & 0xFFFFu, slot = (int)(e >> 16 | x << 8), dim = on ? PDIM(pair) : 0;""",
+)
+
+
 def _adj_hooks():
     from nablaengine.dual import DUAL_DEVICE
     from nablaengine.g1_engine import adjoint as g1_adj, adjoint_contact as g1_ac
@@ -934,9 +941,7 @@ def _adj_hooks():
          """  for (int i = lane; i < MAXCON; i += 32) s.con[i] = __float_as_uint(__ldcs(rec + OFF_CON + i));
   for (int i = lane; i < (MAXCON + 1) / 2; i += 32) s.telem[i] = __float_as_uint(__ldcs(rec + OFF_TELEM + i));
 """),
-        ("""    const int pair = e & 0xFFFFu, slot = e >> 16, dim = on ? PDIM(pair) : 0;""",
-         """    const unsigned x = on ? (s.telem[c >> 1] >> (16 * (c & 1))) & 0xFFFFu : 0u;  // (terrain: the element)
-    const int pair = e & 0xFFFFu, slot = (int)(e >> 16 | x << 8), dim = on ? PDIM(pair) : 0;"""),
+        ADJ_TERRAIN_SLOT,
     )
 
 
