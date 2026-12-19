@@ -17,6 +17,7 @@ from pathlib import Path
 
 import mujoco
 import numpy as np
+from nablaengine.terrain import DEVICE_ORDER, TERRAIN_ABI
 
 import nablaengine
 from nablaengine import cuda, fixtures, provenance
@@ -1170,7 +1171,7 @@ def library_sources(m, foot_pairs, forward_unit=False, target=None, terrain=None
             src += (f'extern "C" int {pfx}_set_terrain(int dev, const void* p) {{\n'
                     f'  int old = 0;\n  cudaGetDevice(&old);\n  cudaError_t e = cudaSetDevice(dev);\n'
                     f'  if (e == cudaSuccess) e = cudaMemcpyToSymbol(g_ter, p, sizeof(TerrainPtrs));\n'
-                    + (f'  if (e == cudaSuccess) e = cudaMemcpyToSymbol(g_tmat, (const void* const*)p + 8, '
+                    + (f'  if (e == cudaSuccess) e = cudaMemcpyToSymbol(g_tmat, (const void* const*)p + 10, '
                        f'sizeof(const float*));  // (TerrainConfig.terrain_material: the elements\' materials)\n'
                        if getattr(terrain, "terrain_material", False) or getattr(terrain, "terrain_sand", False)
                        else '')
@@ -1684,7 +1685,7 @@ def init(model_dir=None, model=None, foot_pairs=None, terrain=None, com_body=Non
                     dirty=dirty, engine=E.name, adj_stage=adj_stage(E, m), com_body=com,
                     com_layout=com_layout(m, terrain, params), rec_words=rec, nq=m.nq, nv=m.nv, nu=m.nu,
                     nbody=m.nbody, kinematics_error=kin_error, maxcon=mc, nefc=nefc,
-                    terrain=terrain.key() if terrain is not None else None,
+                    terrain=terrain.key() if terrain is not None else None, terrain_abi=TERRAIN_ABI,
                     elliptic=bool(int(m.opt.cone) == int(mujoco.mjtCone.mjCONE_ELLIPTIC)),
                     com_words=(((g1_step.com_words(m) if E.forest else 3) + (terrain.com_words() - 3 if terrain is not None else 0))
                                + params.width(m.nv)),
@@ -1727,11 +1728,12 @@ def set_terrain(terrain, devices=None, cell=1.0):
     init()
     if not _STATE["info"].get("terrain"):
         raise RuntimeError("nablaengine.jax_ffi: set_terrain needs a terrain build: init(terrain=TerrainConfig(...))")
-    packed = terrain.pack(cell)
+    from nablaengine.terrain import device_pack
+    packed = device_pack(terrain, cell)
     _terrain_material_check(packed)
     packed["material"] = terrain.material_upload(_STATE["info"].get("terrain"))
     _STATE["terrain_sand"] = packed["sand"]
-    order = ("boxes", "hf_head", "hf_int", "hf_data", "grid", "cell_start", "cell_items", "elem_cell", "material")
+    order = DEVICE_ORDER
     for d in devices or [d for d in jax.local_devices() if d.platform == "gpu"]:
         arrs = []
         for k in order:
@@ -1741,7 +1743,7 @@ def set_terrain(terrain, devices=None, cell=1.0):
             arrs.append(jax.device_put(jnp.asarray(x), d))
         for x in arrs:
             x.block_until_ready()
-        ptrs = (ctypes.c_void_p * 9)(*[x.unsafe_buffer_pointer() for x in arrs])
+        ptrs = (ctypes.c_void_p * len(order))(*[x.unsafe_buffer_pointer() for x in arrs])
         for u in _STATE["info"]["terrain_units"]:
             rc = getattr(_STATE["lib"], f"{u}_set_terrain")(int(d.local_hardware_id), ctypes.cast(ptrs, ctypes.c_void_p))
             if rc:

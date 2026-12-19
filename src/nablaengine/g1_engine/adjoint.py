@@ -1605,7 +1605,9 @@ def cuda_source(m, max_contacts=None, terrain=None, params=None, max_rows=None, 
     maxd = source.max_depth(m)
     adj = adjoint_contact.source(m) + ADJ_DEVICE + ADJ_KERNEL
     if terrain is not None:
+        from nablaengine import terrain_native
         adj = step.apply_hooks(adj, ADJ_TERRAIN_HOOKS)
+        adj = adj.replace("__device__ __noinline__ int adj_terrain_geom(", terrain_native.adjoint() + "__device__ __noinline__ int adj_terrain_geom(")
         adj = step.apply_hooks(adj, (
             ("__device__ __noinline__ int adj_terrain_geom(", DUAL_DEVICE + capbox_dual_source() + CBTER_DIR_VJP_TREE
              + "__device__ __noinline__ int adj_terrain_geom("),
@@ -1617,7 +1619,7 @@ def cuda_source(m, max_contacts=None, terrain=None, params=None, max_rows=None, 
     src = model_hooks.apply(condim4.apply(step.apply_hooks(
         source.header(m, maxd, 1) + step.EXTRA_HEADER + step.step_header(m, max_contacts, terrain, max_rows)
         + tape.header(m, max_contacts, tape.kind(terrain), max_rows, motor is not None) + header(m) + source.DEVICE
-        + step.terrain_source(step.STEP_DEVICE + step.STEP_KERNEL, terrain) + adj,
+        + step.terrain_source(step.STEP_DEVICE + step.STEP_KERNEL, terrain, m) + adj,
         step.capacity_hooks(m, max_rows, terrain) + elliptic.hooks(m, step.STEP_DEVICE + step.STEP_KERNEL)
         + elliptic.adj_hooks(m) + motor_hooks.hooks(m, motor)), m), m)
     import mujoco

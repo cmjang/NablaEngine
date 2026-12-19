@@ -207,11 +207,12 @@ __device__ void terrain_sort_contacts(S& s, int ncon, int lane) {
 """
 
 
-def device_text(src):
+def device_text(src, m=None):
     """The tree engine's TERRAIN_DEVICE with capbox_segs generated from the forest text src and the forest's
     terrain_sort_contacts."""
     g1 = _g1_step()
-    dev = g1.TERRAIN_DEVICE
+    from nablaengine import terrain_native
+    dev = g1.TERRAIN_DEVICE.replace("@@TERRAIN_ROUND@@", terrain_native.device(forest=True, m=m))
     a = dev.index("// permutation of a per-contact array: contact c (lanes c, c - 32) moves to rk[c / 32]")
     b = dev.index("// the terrain's contacts of the robot geoms (virtual pairs NPAIR .. NPAIR + NTG - 1)")
     dev = dev[:a] + SORT_DEVICE + dev[b:]
@@ -763,7 +764,7 @@ def _apply(src, hooks, what):
 def step_source(src, terrain, m=None):
     """The forest's STEP_DEVICE + STEP_KERNEL (src) with the terrain's device code and hooks (m: the model, for box
     robot geoms' CCD text, box_ccd_device)."""
-    dev = device_text(src)
+    dev = device_text(src, m)
     if m is not None and has_box_geoms(m, terrain):
         dev = box_ccd_device(m) + dev
     if _cfg(terrain).object_velocity:
@@ -897,9 +898,10 @@ def object_hooks(src, hooks, terrain, m=None):
 def _adj_hooks():
     from nablaengine.dual import DUAL_DEVICE
     from nablaengine.g1_engine import adjoint as g1_adj, adjoint_contact as g1_ac
+    from nablaengine import terrain_native
     return (
         ("// adj_contact_geom for contact (pair, slot) of the engine's pair table",
-         DUAL_DEVICE + g1_adj.capbox_dual_source() + g1_adj.CBTER_DIR_VJP_TREE + g1_ac.TERRAIN_DEVICE.lstrip("\n")
+         DUAL_DEVICE + g1_adj.capbox_dual_source() + g1_adj.CBTER_DIR_VJP_TREE + terrain_native.adjoint() + g1_ac.TERRAIN_DEVICE.lstrip("\n")
          + "\n// adj_contact_geom for contact (pair, slot) of the engine's pair table"),
         ("  if (!cot) return br;\n  const float* pb = cot + 1;\n",
          "  if (!cot) return br;\n" + g1_adj.ADJ_CAPBOX_DUAL_TREE + "  const float* pb = cot + 1;\n"),

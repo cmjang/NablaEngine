@@ -17,6 +17,7 @@ import mujoco
 import numpy as np
 
 from nablaengine.model import invweight as _invw
+from nablaengine.g1_engine.mesh_tables import MESH_LAYOUT
 
 NEFC = 192
 MAX_CONTACTS = 64
@@ -2545,6 +2546,13 @@ struct TerrainPtrs {
   const int* cstart;   // (nx ny + 1) cell offsets into citems
   const int* citems;   // element indices: box i, or nbox + heightfield j
   const int* ecell;    // (n, 2) each element's first cell
+  const float* cap;    // (ncap, 19): pos, rot, size, quaternion
+  const float* cyl;    // (ncyl, 19): pos, rot, size, quaternion
+  const float* material;  // keep slot 10 for the forest material upload
+  const float* spheres;
+  const float* ellipsoids;
+  const float* meshes;
+""" + "".join(f"  const {'int' if kind == 'i' else 'float'}* {key};\n" for key, kind, _ in MESH_LAYOUT) + r"""
 };
 __device__ TerrainPtrs g_ter;
 // the block's world's object slots (TERRAIN_NOBJ x 15 floats in com after the COM offset; one world per block), set
@@ -2552,6 +2560,8 @@ __device__ TerrainPtrs g_ter;
 __shared__ const float* dk_obj;
 // a box of the terrain (e < OBJ_E0) or the world's object slot e - OBJ_E0
 __device__ __forceinline__ const float* ter_box(int e) { return e >= OBJ_E0 ? dk_obj + 15 * (e - OBJ_E0) : g_ter.box + 15 * e; }
+
+@@TERRAIN_ROUND@@
 
 // height and upward unit normal of the heightfield triangle below local (x, y) (cells split along MuJoCo's
 // (c, r+1)-(c+1, r) diagonal); false outside the grid
@@ -3345,6 +3355,7 @@ __global__ void k_terrain_rays(int n, const float* pnt, const float* vec, float 
           const int e = g_ter.citems[k];
           float all[6], nn[3], d;
           if (e < nbox) { const float* b = g_ter.box + 15 * e; d = tr_box(b, b + 3, b + 12, p, v, all, nn); }
+          else if (e >= nbox + int(g_ter.grid[6])) { d = terrain_round_ray(e, p, v, nn); }
           else {  // a heightfield spans many cells: each one is measured once per ray (the first 128 heightfields)
             const int j = e - nbox;
             if (j < 128) {
@@ -3519,7 +3530,8 @@ __device__ void collide_terrain(S& s, int lane) {
           int e = g_ter.citems[k];
           if (c != max(c0, g_ter.ecell[2 * e]) || r != max(r0, g_ter.ecell[2 * e + 1])) continue;  // once per element
           if (e < nbox) terrain_box(s, pair, g, e);
-          else terrain_hfield(s, pair, g, e - nbox, nbox);
+          else if (e < nbox + int(g_ter.grid[6])) terrain_hfield(s, pair, g, e - nbox, nbox);
+          else terrain_round(s, pair, g, e);
         }
   }
 }
@@ -3648,12 +3660,13 @@ def apply_hooks(src, hooks):
     return src
 
 
-def terrain_source(src, terrain=None):
+def terrain_source(src, terrain=None, m=None):
     """src (STEP_DEVICE + STEP_KERNEL, or text containing them) with the terrain hooks for a terrain build; unchanged
     when terrain is None."""
     if terrain is None:
         return src
-    dev = capbox_segs_source() + "\n" + TERRAIN_DEVICE.lstrip("\n") + "\n"
+    from nablaengine import terrain_native
+    dev = capbox_segs_source() + "\n" + TERRAIN_DEVICE.replace("@@TERRAIN_ROUND@@", terrain_native.device(m=m)).lstrip("\n") + "\n"
     src = apply_hooks(src, [(a, dev + a if b is None else b) for a, b in TERRAIN_HOOKS])
     if terrain[0].mode == "native":
         src = apply_hooks(src, TERRAIN_NATIVE_HOOKS)
