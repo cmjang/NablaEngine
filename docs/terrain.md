@@ -66,6 +66,65 @@ cfg = T.TerrainConfig(geoms=[n for n in body if n != "head_collision"])   # 32 g
 `set_terrain(ter, cell=1.0)` builds a uniform 2-D grid of `cell`-metre cells for the broad phase. Contacts are sorted
 by pair, terrain element and contact index, so results depend only on the contact set.
 
+## Triangle meshes and optional CuACD decomposition
+
+`Terrain.from_mesh(vertices, faces)` compiles one convex hull. A single hull fills cavities, so
+use `decompose="cuacd"` for concave collision geometry. Install `pip install cuacd==0.1.0` or
+the `nablaengine[cuacd]` extra on an NVIDIA machine. Decomposition runs once at startup.
+Simulation and the adjoint use the existing native convex mesh contacts (type 6).
+
+```python
+from nablaengine import terrain as T, torch_ffi
+
+# vertices (N, 3), faces (M, 3) with zero-based integer indices, in meters.
+# A (vertices, faces) tuple or a mesh path readable by trimesh also works.
+scene = T.Terrain.from_mesh(vertices, faces, decompose="cuacd", threshold=0.025,
+                            pos=[2, 0, 0], rot=R)  # R maps mesh axes to world axes
+torch_ffi.set_terrain(scene)  # after init with a TerrainConfig
+scene.save("channel.npz")    # Terrain.load can reuse the compiled terrain without CuACD
+```
+
+For a kinematic object, compile in the source frame. Each hull needs one slot. Upload
+the template library once and supply the transformed slot rows through `pack_com` on each step.
+
+```python
+import numpy as np
+
+asset = T.Terrain.from_mesh("channel.obj", decompose="cuacd", threshold=0.025)
+templates, slots = asset.mesh_slots(pos=[2, 0, 0], rot=np.eye(3))
+cfg = T.TerrainConfig(geoms="body", objects=len(slots))
+torch_ffi.init(model=m, foot_pairs=foot_pairs, terrain=cfg)
+torch_ffi.set_terrain(templates)
+com = T.pack_com(np.zeros((1, 3), np.float32), slots[None])  # convert to CUDA tensors for torch
+```
+
+`asset.mesh_slots(pos, rot)` applies a rigid transform to the asset's compiled poses, including
+any placement supplied to `from_mesh`. The returned rows preserve each hull's individual
+`geom_xpos` and `geom_xmat` offsets. The template terrain contains no static copies. The slot
+limit is 64 hulls per world. See below for velocities and motion within a step.
+
+- `T.decompose_mesh(vertices, faces, **options)` returns convex vertex clouds in the original
+  coordinate system. Reuse them with `T.Terrain.from_hulls(clouds, pos=..., rot=...)`.
+  CuACD approximates the surface. MuJoCo's `maxhullvert` further reduces any part above
+  64 vertices, which can round off fine detail. Inspect small clearances on your asset.
+- The search uses a normalized mesh, `threshold=0.05`, and
+  `preprocess="auto"` for meshes that fail its topology check. Use `"on"` or `"off"` to
+  force or skip remeshing. `resolution=64` sets the remeshing grid. Remeshing can produce
+  dense geometry, so the search on remeshed inputs defaults to `depth=1` and
+  `max_n_cutting=1` to reduce scratch memory. These settings and additional options
+  such as `width` and `merge_hulls` go to `Context.lookahead_decompose`.
+- The context uses `device=-1` and a 512 MiB pool by default. Set a positive `pool_bytes`
+  to override it. The context closes before MuJoCo compilation and on exceptions.
+  Complex meshes may need a larger pool or lower search width and depth. Prefer watertight
+  meshes to preserve thin features and reduce the number of hulls.
+- The on-disk cache stores hulls by input geometry, decomposition settings, vertex limit
+  and library versions. Object pose and pool size do not affect the key. Cache hits skip
+  the CUDA context. Defaults use `~/.cache/nablaengine/cuacd` and respect `DK_CACHE_DIR`
+  and `XDG_CACHE_HOME`. Pass `cache_dir=...` for a specific directory or `cache=False`
+  to bypass the cache.
+
+Run `python scripts/terrain_cuacd_check.py` for the GPU U-channel test.
+
 ## Kinematic collision slots
 
 Set `TerrainConfig(objects=K)` at build time. Each world can choose a different shape for each

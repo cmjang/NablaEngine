@@ -5,6 +5,7 @@ import mujoco
 import numpy as np
 
 from nablaengine.g1_engine.mesh_tables import MESH_LAYOUT, mesh_tables
+from nablaengine.mesh_decomposition import decompose_mesh, mesh_arrays
 
 # Shared by both CUDA uploaders and the generated TerrainPtrs declaration.
 TERRAIN_ABI = 4
@@ -145,6 +146,15 @@ def ellipsoid_object(pos, rot, radii):
     if not (np.isfinite(r).all() and (r > 0).all()):
         raise ValueError("Expected three finite positive radii")
     return _object(pos, rot, (r[0], -r[1], r[2]))
+
+
+def _mesh_pose(pos, rot):
+    p = np.asarray(pos, np.float64).reshape(3)
+    R = np.eye(3) if rot is None else np.asarray(rot, np.float64).reshape(3, 3)
+    if (not np.isfinite(p).all() or not np.allclose(R.T @ R, np.eye(3), atol=1e-6)
+            or np.linalg.det(R) <= 0):
+        raise ValueError("Expected a finite position and a proper rotation matrix")
+    return p, R
 
 
 def mesh_object(pos, rot, mesh_id):
@@ -290,6 +300,53 @@ class Terrain:
         """Element counts in grid, material, and add_to_spec order."""
         return tuple(map(len, (self.boxes, self.hf_head, self.capsules, self.cylinders,
                                self.spheres, self.ellipsoids, self.meshes)))
+
+    @staticmethod
+    def from_mesh(vertices, faces=None, *, decompose=None, pos=(0, 0, 0), rot=None, **options):
+        """Compile a point cloud, triangle mesh or file as static convex terrain.
+
+        The default is a single convex hull. With decompose="cuacd", options
+        go to decompose_mesh. pos and rot place the source frame in the world.
+        """
+        if decompose == "cuacd":
+            hulls = decompose_mesh(vertices, faces, **options)
+        elif decompose is None and not options:
+            hulls = [mesh_arrays(vertices, faces)[0]]
+        else:
+            raise ValueError('Use decompose="cuacd" for decomposition options, or omit both')
+        return Terrain.from_hulls(hulls, pos=pos, rot=rot)
+
+    @staticmethod
+    def from_hulls(hulls, *, pos=(0, 0, 0), rot=None, maxhullvert=None):
+        """Compile convex vertex clouds in a common source frame via MuJoCo."""
+        p, R = _mesh_pose(pos, rot)
+        quat = np.empty(4)
+        mujoco.mju_mat2Quat(quat, R.ravel())
+        spec = mujoco.MjSpec()
+        for i, points in enumerate(hulls):
+            v, _ = mesh_arrays(points, None)
+            # Keep local coordinates small before conversion to MuJoCo floats.
+            center = (v.min(0) + v.max(0)) / 2
+            name = f"hull{i}"
+            mesh = spec.add_mesh(name=name, uservert=(v - center).ravel().tolist())
+            if maxhullvert is not None:
+                mesh.maxhullvert = maxhullvert
+            spec.worldbody.add_geom(type=mujoco.mjtGeom.mjGEOM_MESH, meshname=name,
+                                    pos=(p + R @ center).tolist(), quat=quat.tolist())
+        return Terrain.from_model(spec.compile())
+
+    def mesh_slots(self, pos=(0, 0, 0), rot=None):
+        """Return template-only terrain and (K, 15) slots for this terrain's meshes.
+
+        Apply the given rigid transform to each compiled pose, including
+        MuJoCo's per-hull centering and principal-axis rotation.
+        """
+        if not 0 < len(self.meshes) <= MAX_OBJECTS:
+            raise ValueError(f"mesh_slots needs 1..{MAX_OBJECTS} mesh instances")
+        p, R = _mesh_pose(pos, rot)
+        slots = [mesh_object(p + R @ row[:3], R @ row[3:12].reshape(3, 3), i)
+                 for i, row in enumerate(self.meshes)]
+        return Terrain(mesh_data=self.mesh_data), np.stack(slots)
 
     @staticmethod
     def mesh_fields(m, d, geoms):

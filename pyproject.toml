@@ -31,6 +31,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+cuacd = ["cuacd==0.1.0"]  # GPU convex decomposition of terrain meshes at startup
 jax = [  # nablaengine.jax_ffi: the FFI library is compiled against the installed jaxlib's XLA FFI headers
     "jax==0.12.0.1",
     "jaxlib==0.12.0.1",
