@@ -10,7 +10,7 @@ def device(forest=False, m=None):
     from nablaengine.terrain import MESH_CAPACITY, MESH_LAYOUT
     iterations = int(m.opt.ccd_iterations) if m is not None else 64
     tolerance = float(m.opt.ccd_tolerance) if m is not None else 1e-6
-    # The six robot tangents are independent of DK_CCD_NT on model pairs.
+    # One DN pass for all six robot tangents, independent of DK_CCD_NT on model pairs.
     # Keep the large EPA and clipping routines out of line. Inlining all
     # their support queries and simplex subproblems overwhelms ptxas on DN.
     common = ('cv_epa', 'cy_multicontact', 'cy_polygon_clip', 'polytope3', 'cv_support', 'attach_face')
@@ -22,11 +22,11 @@ def device(forest=False, m=None):
     if core.count(anchor) != 2:
         raise RuntimeError('cylccd: missing support direction')
     core = core.replace(anchor, anchor + ELLIPSOID_SUPPORT)
-    src = ('#define CY_HAS_MESH 1\n#define CY_NT 4\n#define CY_REC 1\n'
+    src = ('#define CY_HAS_MESH 1\n#define CY_NT 6\n#define CY_REC 1\n'
            f'#define CY_NPOLY {MESH_CAPACITY}\n#define CY_NDEG {MESH_CAPACITY}\n'
            f'#define CY_GJK_ITERATIONS {iterations}\n#define CY_EPA_ITERATIONS {iterations}\n'
            f'#define CY_CCD_TOLERANCE {tolerance:.9g}f\n' + cylccd.CYREC
-           + '#define DN_K CY_NT\n' + dn_device((4,)) + core
+           + '#define DN_K CY_NT\n' + dn_device((6,)) + core
            + cylccd.GLOBAL.replace('@CSINK@', '') + cylinder.DEVICE)
     # ADL also sees model-pair helpers in the enclosing namespace for RF
     # and D1. Qualify these calls when the model itself contains cylinders.
@@ -245,6 +245,23 @@ __device__ const float* terrain_contact_row(int e, int* type, float* row) {
 __device__ int terrain_mesh_index(int e, const float* b) {
   return e>=OBJ_E0 ? int(ter_box(e)[13]) : int((b-g_ter.meshes)/19);
 }
+#if TERRAIN_HF_NATIVE
+// The native contact tape already has an auxiliary word per contact.
+// For the inflated GJK path, save the last subdistance input, including
+// dropped vertices. Seven bits per pair (mesh vertex and capsule end),
+// three for the count. Zero selects the ordinary checked RF replay.
+__device__ unsigned terrain_simplex(const terrain_ccd::CyRec& rec) {
+  if(rec.kind!=2 || rec.n<1 || rec.n>4) return 0;
+  unsigned word=unsigned(rec.n)<<28;  // bits 28..30, never a NaN in float tape storage
+  for(int i=0;i<rec.n;i++) {
+    if(unsigned(rec.v2[i])>=64) return 0;
+    word|=unsigned(rec.v2[i] | (rec.v1[i]==-3 ? 64 : 0)) << (7*i);
+  }
+  return word;
+}
+template<class S>
+__device__ __forceinline__ int add_contact_aux(S&, int, int, float, const float*, const float*);
+#endif
 // MuJoCo orders sphere and capsule before ellipsoid/cylinder, box before mesh.
 __device__ bool terrain_flip(int gt, int tt) {
   return tt == 6 || (gt < tt && gt != 3);
@@ -254,7 +271,7 @@ __device__ void terrain_round_contacts(int gt, const float* p, const float* q, c
                                       terrain_ccd::EllipsoidHit* hit=nullptr) {
   int tt; float row[19]; const float* b=terrain_contact_row(e,&tt,row);
   if(gt==2 && sz[1]<=1e-12f)gt=1;
-  o.n = 0; o.unsupported = 0;
+  o.n = 0; o.unsupported = 0; o.aux = 0;
   @@CAPSULE@@
   if (tt == 5 && gt == 1) {
     float axis[3] = {b[5], b[8], b[11]}, d, pos[3], n[3], fr[9];
@@ -268,6 +285,13 @@ __device__ void terrain_round_contacts(int gt, const float* p, const float* q, c
   if (tt==5 && gt==3 && terrain_ccd::cyl_box(p,q,sz,b,o,-1,nullptr,nullptr)) return;
   const bool flip = terrain_flip(gt,tt);
   int mi=tt==6 ? terrain_mesh_index(e,b) : 0;
+#if TERRAIN_HF_NATIVE
+  if(tt==6 && (gt==1 || gt==2)) {
+    terrain_ccd::CyRec rec;
+    terrain_ccd::cyc_pair_x(gt,0,p,q,sz,tt,mi,b,b+15,b+12,o,&rec,false);
+    if(o.n) o.aux=terrain_simplex(rec);
+  } else
+#endif
   if (flip) terrain_ccd::cyc_pair_r(gt, 0, p, q, sz, tt, mi, b, b+15, b+12, o);
   else terrain_ccd::cyc_pair_r(tt, mi, b, b+15, b+12, gt, 0, p, q, sz, o);
   if (flip) for (int i=0;i<o.n;i++) {
@@ -322,6 +346,16 @@ __device__ void terrain_round(S& s, int pair, int g, int e) {
     for(int k=0;k<3;k++) x[k]=fmaxf(0.f,fmaxf(limits[k]-x[k],x[k]-limits[k+3]));
     float bound=c_grbound[g]+pad;
     if(dot3(x,x)>bound*bound) return;
+    if(c_gtype[g]==2) {
+      // Project the whole capsule core onto the hull axes. The remaining
+      // coordinate gaps bound the distance to every point on the segment.
+      float axis[3], u[3];
+      zaxis_rn(s.gq[g],axis);
+      mtv3(b+3,axis,u);
+      for(int k=0;k<3;k++) x[k]=fmaxf(0.f,x[k]-c_gsize[3*g+1]*fabsf(u[k]));
+      bound=c_gsize[3*g]+pad;
+      if(dot3(x,x)>bound*bound) return;
+    }
   }
   // Distance to the finite cylinder or capsule core in its local frame.
   // The small allowance covers rotation and subtraction roundoff on long rungs.
@@ -345,7 +379,14 @@ __device__ void terrain_round(S& s, int pair, int g, int e) {
   }
   terrain_ccd::RoundSink o;
   terrain_round_contacts(c_gtype[g], s.gx[g], s.gq[g], c_gsize+3*g, e, o);
-  for (int i=0;i<o.n;i++) add_contact(s, pair, (e<<8)|o.slot[i], o.dist[i], o.pos[i], o.fr[i]);
+  for (int i=0;i<o.n;i++) {
+#if TERRAIN_HF_NATIVE
+    int c=add_contact_aux(s,pair,(e<<8)|o.slot[i],o.dist[i],o.pos[i],o.fr[i]);
+    if(c>=0) s.con_aux[c]=o.aux;
+#else
+    add_contact(s, pair, (e<<8)|o.slot[i], o.dist[i], o.pos[i], o.fr[i]);
+#endif
+  }
   if(o.unsupported) atomicOr(&s.unsupported,o.unsupported);
 }
 // Exact ray intersections: lateral quadratic, then flat caps or spherical ends.
@@ -355,8 +396,26 @@ __device__ float terrain_round_ray(int e, const float* p, const float* v, float*
   for(int k=0;k<3;k++) delta[k]=p[k]-b[k];
   mtv3(b+3,delta,x); mtv3(b+3,v,d);
   if (tt==6) {
+    // Reject a miss of the compiled local box before loading polygon data.
+    // Parallel rays inside a slab leave its interval unconstrained.
+    int mi=terrain_mesh_index(e,b);
+    const float* box=g_ter.grid+13+int(g_ter.grid[12])+6*mi;
+    float near_t=0.f, far_t=1e30f;
+    #pragma unroll
+    for(int k=0;k<3;k++) {
+      float pad=1e-5f*(1.f+fabsf(x[k])+g_ter.grid[13+mi]);
+      float a=box[k]-pad-x[k], z=box[k+3]+pad-x[k];
+      if(d[k]==0.f) {
+        if(a>0.f || z<0.f) return -1.f;
+      } else {
+        float t0=a/d[k], t1=z/d[k];
+        near_t=fmaxf(near_t,fminf(t0,t1));
+        far_t=fminf(far_t,fmaxf(t0,t1));
+      }
+    }
+    if(near_t>far_t) return -1.f;
     // Clip the ray to the outward half-spaces of the collision hull.
-    int m=g_ter.c_gmesh[terrain_mesh_index(e,b)], pa=g_ter.c_mpadr[m];
+    int m=g_ter.c_gmesh[mi], pa=g_ter.c_mpadr[m];
     float lo=-1e30f, hi=1e30f;
     int enter=-1, leave=-1;
     for(int i=pa; i<pa+g_ter.c_mpnum[m]; i++) {
@@ -439,13 +498,23 @@ def adjoint():
     code = code.replace('const int g1 = (int)(s1 - c_gsize) / 3, g2 = (int)(s2 - c_gsize) / 3;',
                                  'const int g1 = t1 == 6 ? terrain_mesh_index(e, p1) : 0, g2 = t2 == 6 ? terrain_mesh_index(e, p2) : 0;')
     code = code.replace('CSink', 'RoundSink')
+    # A taped simplex uses exactly the shrunk core's support features.
+    # Keep the RF validation for records inferred by the backward search.
+    search = '    cyc_pair_x(t1, g1, p1, q1, s1, t2, g2, p2, q2, s2, o, rec, false);'
+    validate = 'if (rec->kind > 0) {'
+    if code.count(search) != 1 or code.count(validate) != 1:
+        raise RuntimeError('cylccd: missing RF search or record validation')
+    code = code.replace(search, '''
+    const bool taped = rec->kind == -2;
+    if (taped) rec->kind = 2;
+    cyc_pair_x(t1, g1, p1, q1, s1, t2, g2, p2, q2, s2, o, rec, taped);''')
+    code = code.replace(validate, 'if (!taped && rec->kind > 0) {')
     # MuJoCo orders the robot first for mesh and capsule-cylinder, second for cylinder-box.
     loop = 'for (int j0 = 0; j0 < 12; j0 += CY_NT) {'
     if code.count(loop) != 1:
         raise RuntimeError('cylccd: missing pose tangent loop')
     code = code.replace(loop, '''const int first = robot_first ? 0 : 6;
-  // Sphere support uses only its center and radius. Skip the second
-  // DN replay entirely and return exact zeros for all three rotations.
+  // Sphere support uses only its center and radius. Return exact zeros for rotations.
   const bool sphere = (robot_first ? t1 : t2) == 1;
   const int end = first + (sphere ? 3 : 6);
   if (sphere) for (int k = 3; k < 6; k++) gb[first + k] = 0.f;
@@ -492,7 +561,7 @@ __device__ __noinline__ int adj_round_ccd(int e, int slot, int gt, const float* 
   return (-.5f<fr[1] && fr[1]<.5f) ? 0 : ADJ_BR_FRAME_Z;
 }
 
-__device__ int adj_terrain_round(int e, int slot, int gt, const float* sz, const float* p,
+__device__ int adj_terrain_round(int e, int slot, unsigned aux, int gt, const float* sz, const float* p,
                                 const float* q, float* dist, float* pos, float* fr,
                                 float* nu, const float* cot, float* gb, RoundRec* saved=nullptr) {
   int tt; float row[19]; const float* b=terrain_contact_row(e,&tt,row);
@@ -507,6 +576,19 @@ __device__ int adj_terrain_round(int e, int slot, int gt, const float* sz, const
   } else if(tt==5 && gt==3)
     analytic=terrain_ccd::cyl_box(p,q,sz,b,o,slot,cot,gb);
   if(!analytic && (tt==6 || (tt==5 && gt!=1))) {
+    // The shrunk sphere is a point and the shrunk capsule support is
+    // exactly one of its two ends. The mesh support is a local vertex.
+    // Reconstruct these discrete inputs before the first RF evaluation.
+    const unsigned count=aux>>28;
+    if(tt==6 && count>=1 && count<=4 && saved && !cot && (gt==1 || gt==2)) {
+      saved->kind=-2;  // taped simplex, no cached contact values yet
+      saved->n=count;
+      for(int i=0;i<saved->n;i++) {
+        int pair=aux>>(7*i);
+        saved->v1[i]=gt==1 ? -1 : (pair&64 ? -3 : -2);
+        saved->v2[i]=pair&63;
+      }
+    }
     // The replay records the RF contact and (for discrete supports) the
     // verified simplex/face. The second call only propagates the robot VJP.
     return adj_round_ccd(e,slot,gt,sz,p,q,tt,b,dist,pos,fr,nu,cot,gb,saved);
@@ -626,6 +708,7 @@ CAPSULE_CALL = 'if(tt==1 || tt==2) { terrain_capsule_contacts(gt,p,q,sz,b,o); re
 SINK = r'''
 using ::t_fabs; using ::t_sqrt; using ::t_fmin; using ::t_fmax;
 struct RoundSink {
+  unsigned aux;
   int n, unsupported;
   int slot[8]; float dist[8], pos[8][3], fr[8][9];
 };

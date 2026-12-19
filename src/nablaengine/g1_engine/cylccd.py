@@ -816,6 +816,47 @@ struct CyBuf {
 """
 
 TERRAIN_MULTI = r"""
+// A capsule against the interior of a hull face is the common floor case.
+// No face-face pair is possible. If both endpoints survive every plane,
+// polygon clipping just swaps the endpoints once per plane. Keep the
+// original arithmetic, winding, witness ordering and normal tangents.
+// Return -1 for cases requiring the general clipping buffers.
+__device__ __noinline__ int cy_capsule_mesh(int& cset, f3& cdir, const Polytope& pt, int fidx,
+    f3 x1, f3 x2, const CGeom& g1, const CGeom& g2, f3* w1, f3* w2, float* dists) {
+  int fv[3], fi[3], idx[2], res[2];
+  f3 fx[3], normals[2], axis, end, start;
+  face_verts(pt.face[fidx], fv);
+  int dim = cy_feature_dim(fv, pt, 1, fi, fx);
+  if (dim < 2) return -1;  // a single vertex can have more than two incident faces
+  int nn = cy_mesh_normals(dim, fi, g2, normals, idx);
+  cy_capsule_edge_normals(g1, x1, &axis, &end, &start);
+  if (!cy_aligned_face_edge(&axis, 1, normals, nn, x2 - x1, res)) return 1;
+  f3 n = normals[res[1]];
+  const int face = c_mpadr[g2.mesh] + idx[res[1]], nv = c_mpvnum[face];
+  if (nv < 3) return 1;
+  const int last = c_mpvadr[face] + nv - 1, va = c_mvadr[g2.mesh];
+  f3 root = rmul(g2.R, cy_mvert(va + c_mpvert[last])) + g2.pos;
+  f3 a = root;
+  for (int j = 1; j <= nv; j++) {
+    f3 b = j == nv ? root : rmul(g2.R, cy_mvert(va + c_mpvert[last-j])) + g2.pos;
+    f3 plane = cr3(b - a, (a + n) - a);
+    if (!(dt3(start - a, plane) > -1e-10f && dt3(end - a, plane) > -1e-10f)) return -1;
+    a = b;
+  }
+  int nc = 0;
+  for (int i = 0; i < 2; i++) {
+    f3 v = ((nv + i) & 1) ? end : start;
+    if (dt3(v - root, n) <= 0.f) {
+      cy_witness_on_face(v, root, n, -n, w2 + nc, w1 + nc, dists + nc);
+      nc++;
+    }
+  }
+  if (!nc) return 1;
+  cset = 1;
+  cdir = -n;
+  return nc;
+}
+
 template<int NP, int ND>
 __device__ __noinline__ int cy_clip(int& cset, f3& cdir, const Polytope& pt, int fidx, f3 x1, f3 x2,
                                     const CGeom& g1, const CGeom& g2, f3* w1, f3* w2, float* dists) {
@@ -851,8 +892,10 @@ def _terrain_clip():
     entry = ENTRY[:i] + """  int cset = 0;
   f3 cdir;
   if (midx > -1) {
-    if (g2.type == 6)
-      nc = cy_clip<CY_NPOLY, CY_NDEG>(cset, cdir, pt, midx, x1, x2, g1, g2, w1, w2, dists);
+    if (g2.type == 6) {
+      nc = g1.type == 2 ? cy_capsule_mesh(cset, cdir, pt, midx, x1, x2, g1, g2, w1, w2, dists) : -1;
+      if (nc < 0) nc = cy_clip<CY_NPOLY, CY_NDEG>(cset, cdir, pt, midx, x1, x2, g1, g2, w1, w2, dists);
+    }
     else
       nc = cy_clip<16, 3>(cset, cdir, pt, midx, x1, x2, g1, g2, w1, w2, dists);
 """ + ENTRY[j:].replace("mb.cset", "cset").replace("mb.cdir", "cdir")
