@@ -87,7 +87,7 @@ def _table(m, max_contacts=None, max_rows=None, motor=False, terrain=False, slee
             continue
         n = n(m.nq, nv, ntri, nc, step.nefc(nc, m, max_rows)) if callable(n) else n
         if sleeping and name == "reserved":
-            n = 2  # awake mask (one bit per kinematic tree)
+            n = 2 + int(nv > 64)  # wide nlim followed by awake mask (one bit per kinematic tree)
         if st is not None and name in ("L_H", "L_Q"):
             n = st["nnz_lh" if name == "L_H" else "nnz_lq"]
         out.append((name, define, off, n))
@@ -171,7 +171,7 @@ def decode(arr, m, max_contacts=None, max_rows=None, motor=False, terrain=False,
                h_dense=(flags & FLAG_H_DENSE) != 0,
                min_nu=a[..., lay["min_nu"][0]])
     if sleeping:
-        mask = u[..., sl("reserved")].astype(np.uint64)
+        mask = u[..., sl("reserved")][..., -2:].astype(np.uint64)
         out["awake_mask"] = mask[..., 0] | (mask[..., 1] << np.uint64(32))
     cw = u[..., sl("clamp")].astype(np.uint64)
     out["clamp"] = sum(cw[..., k] << np.uint64(32 * k) for k in range(cw.shape[-1]))

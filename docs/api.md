@@ -77,7 +77,13 @@ reconstructs the partition from the recorded contact pairs. The option can
 save work on many small disconnected trees. Benchmark your model, especially
 if most DOFs form one connected component.
 
-Both options use the one-warp packed solver (up to 64 DOFs). They require
+Both options use the one-warp packed solver (up to 128 DOFs and 64 trees).
+For more than 64 DOFs use `DK_NV128_MCHOL=dense` at build time. The
+wide solver keeps the tree mask in 64 bits, then expands each component to
+two 64-bit DOF words for factorization and replay. The first reserved tape word
+retains the limit count. Packed storage at 128 DOFs costs 33,024 bytes per
+triangle. Prefer the ordinary sparse backend for sparse scenes unless profiling
+shows a benefit. See `scripts/forest_schedule_wide_check.py`. Both options require
 `DK_FOREST_LATENCY=0`, `DK_FOREST_TREE_CHOL=0`, and no equality constraints,
 tendons, BAM actuators or noslip pass. See `scripts/forest_schedule_check.py`
 for reproducible checks.

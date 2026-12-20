@@ -1,4 +1,4 @@
-"""Optional one-warp tree scheduling for forest's packed (NV <= 64) solver.
+"""Optional one-warp tree scheduling for forest's packed solver (up to 128 DOFs, 64 trees).
 
 Collision detection always sees the whole forest. Scheduling is local to a
 substep, including in reverse, where the tape supplies the mask and pair ids.
@@ -186,13 +186,69 @@ __device__ __noinline__ void block_solve(S& s, const float* A, float* b, int lan
 """
 
 
+# Keep connected components in tree space for the wide solver. Each lane
+# expands its component into two words just once before triangular solves.
+_WIDE = r"""
+struct Columns {
+  TreeBits lo, hi;
+  __device__ operator bool() const { return lo || hi; }
+  __device__ int first() const { return lo ? __ffsll(lo)-1 : hi ? 63+__ffsll(hi) : -1; }
+  __device__ int last() const { return hi ? 127-__clzll(hi) : 63-__clzll(lo); }
+  __device__ void pop() { if (lo) lo &= lo-1; else hi &= hi-1; }
+  __device__ void erase(int k) {
+    if (k < 64) lo &= ~(1ull << k);
+    else hi &= ~(1ull << (k-64));
+  }
+  __device__ Columns operator^(Columns b) const { return {lo ^ b.lo, hi ^ b.hi}; }
+};
+__device__ const Columns wide_dofs[NTREE] = {@WIDE@};
+__device__ __forceinline__ Columns expand_trees(TreeBits trees) {
+  Columns c = {};
+  for (; trees; trees &= trees-1) {
+    int t = __ffsll(trees)-1;
+    c.lo |= wide_dofs[t].lo;
+    c.hi |= wide_dofs[t].hi;
+  }
+  return c;
+}
+"""
+
+
+def _wide_device(dofs):
+    masks = [int(v[:-3], 16) for v in dofs]
+    wide = ",".join(f"{{{v & ((1<<64)-1)}ull,{v>>64}ull}}" for v in masks)
+    src = _WIDE.replace("@WIDE@", wide)
+    dev = _DEVICE.replace("using TreeBits = unsigned long long;", "using TreeBits = unsigned long long;\n" + src)
+    dev = dev.replace("@DOFS@", ",".join(f"{1<<i}ull" for i in range(len(masks))))
+    # Wide dense triangular solves descend in DOF order without the small
+    # solver's special cases for 32/64 lanes.
+    a = dev.index("          if constexpr (REUSE) {")
+    b = dev.index("          rhs[r] = __fmaf_rn", a)
+    dev = dev[:a] + dev[b:]
+    for old, new in (
+        ("TreeBits group[R]", "Columns group[R]"),
+        ("group[r] = cols[r] = mask;", "group[r] = cols[r] = expand_trees(mask);"),
+        ("__ffsll(cols[r])-1", "cols[r].first()"),
+        ("63-__clzll(cols[r])", "cols[r].last()"),
+        ("TreeBits p = group", "Columns p = group"),
+        ("p &= p-1", "p.pop()"),
+        ("__ffsll(p)-1", "p.first()"),
+        ("63-__clzll(p)", "p.last()"),
+        ("cols[r] &= cols[r]-1;", "cols[r].pop();"),
+        ("p ^= 1ull << k;", "p.erase(k);"),
+        ("cols[r] ^= 1ull << j;", "cols[r].erase(j);"),
+    ):
+        dev = dev.replace(old, new)
+    return dev
+
+
 def _solves(src, m, sleeping, islands):
     ids, dofs = [], []
     for t, (start, n) in enumerate(zip(m.tree_dofadr, m.tree_dofnum)):
         ids.extend([str(t)] * int(n))
         dofs.append(hex(((1 << int(n)) - 1) << int(start)) + "ull")
     code = (
-        _DEVICE.replace("@IDS@", ",".join(ids))
+        (_wide_device(dofs) if m.nv > 64 else _DEVICE).replace("@IDS@", ",".join(ids))
         .replace("@DOFS@", ",".join(dofs))
         .replace("@ISLANDS@", "true" if islands else "false")
     )
@@ -263,8 +319,12 @@ def _solves(src, m, sleeping, islands):
 
 
 def engine(src, m, params, sleeping, sleep_tol, islands, bam):
-    if m.nv > 64 or m.ntree > 64 or m.neq or m.ntendon or bam is not None:
-        raise ValueError("tree schedules require packed forest (NV <= 64) without equality, tendon or BAM")
+    if m.nv > 64:
+        from nablaengine.forest_engine import nv128
+        if nv128.sparse(m):
+            raise ValueError("Wide schedules require packed factors. Set DK_NV128_MCHOL=dense for this build")
+    if m.ntree > 64 or m.neq or m.ntendon or bam is not None:
+        raise ValueError("tree schedules require packed forest (at most 64 trees) without equality, tendon or BAM")
     if m.opt.noslip_iterations or os.getenv("DK_FOREST_TREE_CHOL", "0") != "0":
         raise ValueError("tree scheduling requires noslip_iterations=0 and DK_FOREST_TREE_CHOL=0")
     if sleeping and not (math.isfinite(sleep_tol) and 1e-37 <= sleep_tol <= 3e38):
@@ -374,12 +434,15 @@ def _sleep(src, m, params, tol):
   for (int i = lane; i < NV; i += 32) if (!live(s.awake,i)) s.qacc[i] = 0.f;
   __syncwarp();""",
     )
-    src = _edit(
-        src,
-        "__stcs(rec + OFF_RESERVED, 0.f);",
-        """__stcs(rec + OFF_RESERVED, __uint_as_float((unsigned)s.awake));
-      __stcs(rec + OFF_RESERVED + 1, __uint_as_float((unsigned)(s.awake >> 32)));""",
-    )
+    # OFF_RESERVED already stores nlim for nv128. Preserve it before the mask.
+    lo, hi = (" + 1", " + 2") if m.nv > 64 else ("", " + 1")
+    mask = f"""__stcs(rec + OFF_RESERVED{lo}, __uint_as_float((unsigned)s.awake));
+      __stcs(rec + OFF_RESERVED{hi}, __uint_as_float((unsigned)(s.awake >> 32)));"""
+    if m.nv > 64:
+        mark = "__stcs(rec + OFF_RESERVED, __uint_as_float((unsigned)(s.nefc_dof - NFLOSS)));"
+        src = _edit(src, mark, mark + "\n      " + mask)
+    else:
+        src = _edit(src, "__stcs(rec + OFF_RESERVED, 0.f);", mask)
     src = _edit(src, "s.qvel[i] += h * s.tmp[i];", "if (live(s.awake,i)) s.qvel[i] += h * s.tmp[i];")
     src = _edit(
         src, "  // free joints: integrate_root;", " if (live(s.awake,c_dadr[b]))  // free joints: integrate_root;"
@@ -387,9 +450,9 @@ def _sleep(src, m, params, tol):
     src = _edit(
         src,
         "s.hdr = (int)hd;",
-        """s.hdr = (int)hd;
-    s.awake = __float_as_uint(__ldcs(rec + OFF_RESERVED)) |
-              ((TreeBits)__float_as_uint(__ldcs(rec + OFF_RESERVED + 1)) << 32);""",
+        f"""s.hdr = (int)hd;
+    s.awake = __float_as_uint(__ldcs(rec + OFF_RESERVED{lo})) |
+              ((TreeBits)__float_as_uint(__ldcs(rec + OFF_RESERVED{hi})) << 32);""",
     )
     start = src.index("void adj_poses(")
     end = src.index("void adj_integrator(", start)
