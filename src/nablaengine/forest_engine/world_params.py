@@ -6,7 +6,8 @@ from nablaengine.g1_engine import world_params as G
 
 FOREST_FIELDS = ("foot_solref", "foot_solimp", "dof_damping", "dof_armature", "dof_frictionloss", "frictionloss_solref",
                  "frictionloss_solimp", "torso_mass", "torso_inertia", "foot_torsional", "object_size", "gravity",
-                 "xfrc", "body_inertial", "sole_thickness", "foot_offset", "actuator_kp", "actuator_kv")
+                 "xfrc", "body_inertial", "sole_thickness", "foot_offset", "actuator_kp", "actuator_kv",
+                 "body_pose", "geom_size", "jnt_range")
 
 ADJ_GCTRL = ("  for (int i = lane; i < NU; i += 32) gctrl[(size_t)w * NU + i] = s.ubar[i];\n",
              "  for (int i = lane; i < NU; i += 32) gctrl[(size_t)w * (NU + NPARAM + 1) + i] = s.ubar[i];  // (world_params)\n"
@@ -116,11 +117,12 @@ def check(m, params, foot_pairs, com_body):
     if "object_size" in params.fields:
         from nablaengine.forest_engine import object_size
         object_size.check(m, params, com_body)
-    from nablaengine.forest_engine import world_forces, body_params, floss, actuator_gains
+    from nablaengine.forest_engine import world_forces, body_params, floss, actuator_gains, slot_params
     world_forces.check(m, params)
     floss.check(m, params)
     actuator_gains.check(m, params)
     body_params.check(m, params, foot_pairs, com_body)
+    slot_params.check(m, params)
     if ("foot_solref" in params.fields or "foot_solimp" in params.fields) and not list(foot_pairs):
         raise ValueError("PhysicsParams foot_solref / foot_solimp on the forest engine: init(foot_pairs=) must name the "
                          "contact pairs they apply to")
@@ -169,7 +171,7 @@ def apply_params(src, m, params, part, pw_off):
     inertial = body_params.inertial_active(params)
     torso = "torso_mass" in params.fields or "torso_inertia" in params.fields or inertial
     if part == "kinematics":
-        if not torso:
+        if not torso or m.nbody > 64:
             return src
         src = src.replace("float ip[3]", "float ip[7]")
         src = G._apply(src, G.TORSO_KIN)
