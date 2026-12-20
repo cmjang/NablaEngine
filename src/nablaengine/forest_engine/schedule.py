@@ -1,11 +1,13 @@
-"""Optional one-warp tree scheduling for forest's packed solver (up to 128 DOFs, 64 trees).
+"""Optional one-warp tree scheduling for forest (up to 128 DOFs, 64 trees).
 
-Collision detection always sees the whole forest. Scheduling is local to a
-substep, including in reverse, where the tape supplies the mask and pair ids.
+Boolean sleeping retains the stateless schedule. Persistent sleeping carries
+per-world counters and island links in com and filters inactive collision pairs.
+Reverse uses the taped masks and pair ids rather than the current sleep state.
 """
 
 import math
 import os
+import re
 
 
 def _edit(src, anchor, replacement):
@@ -14,13 +16,22 @@ def _edit(src, anchor, replacement):
     return src.replace(anchor, replacement)
 
 
-def host(src):
+def host(src, persistent=False):
     for anchor, copy in (
         ("g.ncon = s.ncon; g.nefc = s.nefc;", "g.awake = s.awake;"),
         ("s.ncon = g.ncon; s.nefc = nefc;", "s.awake = g.awake;"),
     ):
         src = _edit(src, anchor, anchor + " " + copy)
+    if persistent:
+        src = src.replace("load_fixtures(s, com, w, lane);", "load_fixtures(s, com, w, lane); if (!lane) s.sleep = const_cast<float*>(com) + (size_t)w * SLEEP_STRIDE + SLEEP_OFF;")
+        src = src.replace("g.awake = s.awake;", "g.awake = s.awake; g.sleep = s.sleep; g.busy = s.busy;")
+        src = src.replace("s.awake = g.awake;", "s.awake = g.awake; s.sleep = g.sleep; s.busy = g.busy;")
+        src = stride(src)
     return src
+
+
+def stride(src):
+    return src.replace("w * COM_WORDS", "w * SLEEP_STRIDE").replace("w * COM_STRIDE", "w * SLEEP_STRIDE")
 
 
 _DEVICE = r"""
@@ -268,6 +279,54 @@ def _solves(src, m, sleeping, islands):
         src = src[:end] + "\n  " + fields + src[end:]
     mark = "  // Newton solver from the warm start"
     src = _edit(src, mark, "  partition<false>(s, lane, ncon);\n" + mark)
+    from nablaengine.forest_engine import nv128
+    if nv128.sparse(m):
+        src = _sparse_solves(src, m, sleeping)
+    elif islands and not sleeping and 48 < m.nv <= 64 and m.tree_dofnum[0] > 32:
+        src = _register_islands(src, int(m.tree_dofnum[0]))
+    else:
+        src = _masked_solves(src)
+    if islands:
+        mark = "    world[q] = __ballot_sync(0xffffffffu, w);"
+        src = _edit(
+            src,
+            mark,
+            mark
+            + """
+    int body = b1 ? b1 : b2;
+    TreeBits key = c < ncon && body ? s.block[tree_id[c_dadr[body]]] : 0;
+    unsigned peers = __match_any_sync(0xffffffffu, key);
+    if (c < ncon) s.peers[c] = peers;""",
+        )
+        mark = "  for (unsigned m = act[q] & (pass ? ~world[q] : world[q]); m;) {"
+        src = _edit(
+            src,
+            mark,
+            """  for (unsigned pool = act[q] & (pass ? ~world[q] : world[q]); pool;)
+  for (unsigned m = pool & s.peers[32*q + __ffs(pool)-1]; m;) {""",
+        )
+        src = _edit(src, "    m &= ~gm;", "    m &= ~gm; pool &= ~gm;")
+    return src
+
+
+def _register_islands(src, leading):
+    """Large leading tree: use register Cholesky with a disconnected trailing block.
+
+    The first tree spans more than a warp, so solving the small trailing
+    islands in lockstep with it saves few pivots. Skip the cross-block Schur
+    updates when it is isolated. The mass matrices are always tree-local.
+    The saved packed factor already encodes the partition (zero cross terms),
+    so the regular triangular solves can consume it directly in reverse.
+    """
+    head = "void chol_solve_reg(const float* A, float* L, float* b, int lane)"
+    src = _edit(src, head, head[:-1] + ", bool coupled = false)")
+    update = "      float ljk = __shfl_sync(0xffffffffu, j < 32 ? a0[k] : a1[k], j & 31);"
+    src = _edit(src, update, f"      if (k < {leading} && j >= {leading} && !coupled) continue;\n" + update)
+    return _edit(src, "CHOL_H_SOLVE(s.L, s.L, s.p, lane, s.cbuf);",
+                 "chol_solve_reg(s.L, s.L, s.p, lane, s.block[0] != tree_dofs[0]);")
+
+
+def _masked_solves(src):
     # The implicitfast free-body gyroscopic correction solves three
     # additional Q right hand sides (one also uses s.lam).
     start = src.index("void adj_solves(")
@@ -295,42 +354,140 @@ def _solves(src, m, sleeping, islands):
             f"CHOL_M_SOLVE(s.{a}, s.L, s.{b}, lane, s.cbuf);",
             f"block_solve<true,true>(s, s.{a}, s.{b}, lane);",
         )
-    if islands:
-        mark = "    world[q] = __ballot_sync(0xffffffffu, w);"
-        src = _edit(
-            src,
-            mark,
-            mark
-            + """
-    int body = b1 ? b1 : b2;
-    TreeBits key = c < ncon && body ? s.block[tree_id[c_dadr[body]]] : 0;
-    unsigned peers = __match_any_sync(0xffffffffu, key);
-    if (c < ncon) s.peers[c] = peers;""",
-        )
-        mark = "  for (unsigned m = act[q] & (pass ? ~world[q] : world[q]); m;) {"
-        src = _edit(
-            src,
-            mark,
-            """  for (unsigned pool = act[q] & (pass ? ~world[q] : world[q]); pool;)
-  for (unsigned m = pool & s.peers[32*q + __ffs(pool)-1]; m;) {""",
-        )
-        src = _edit(src, "    m &= ~gm;", "    m &= ~gm; pool &= ~gm;")
+    return src
+
+
+def _sparse_solves(src, m, sleeping):
+    """Keep nv128's factor formats and pivot order, with uniform pivot skips.
+
+    An inactive tree has an identity factor and zero RHS. This also makes
+    dense fallback and surrogate reconstruction safe consumers of the tape.
+    Static Hessian fill may span trees; contact wake votes ensure that every
+    nonzero cross-tree entry has two awake endpoints.
+    """
+    if not sleeping:
+        return src
+    from nablaengine.forest_engine import nv128
+    st = nv128.storage(m)
+    # Sparse solver definitions precede Sim; make the mask primitive visible.
+    a = src.index("using TreeBits =")
+    b = src.index("__device__ __forceinline__ TreeBits warp_union", a)
+    # _wide_device also inserts Columns here; all of this is independent of S.
+    declarations = src[a:b]
+    src = src[:a] + src[b:]
+    at = src.index("// (nv128 stage 3) chol_solve_tree")
+    src = src[:at] + declarations + src[at:]
+
+    # The scheduled sparse implementation uses loop factors. The diagnostic
+    # straight-line mass backend has a different generated register layout.
+    if nv128.mchol() != "loop":
+        raise ValueError("sparse sleeping requires DK_NV128_MCHOL=loop (the default)")
+    names = {"chol_solve_tree": ("nvt", False), "chol_solve_tree_m": ("nvm", False),
+             "chol_solve_tree_c": ("nvc", False), "chol_solve_hp": ("nvh", True),
+             "chol_resolve_hp_vsolve": ("chol_resolve_hp", True),
+             "hp_solve_packed_vsolve": ("hp_solve_packed", True),
+             "chol_resolve_hp_fsolve_m": ("chol_resolve_hp", True),
+             "chol_resolve_hp_back": ("chol_resolve_hp", True)}
+    # Add the mask explicitly, including the vector-solve helpers. Default
+    # all-awake preserves internal low-rank helper calls.
+    funcs = names | {n: (None, False) for n in
+                     ("tree_solve_packed", "chol_resolve_hp", "hp_solve_packed")}
+    for name, (pfx, permuted) in funcs.items():
+        pattern = r"(void " + name + r"\([^\n]*?)(\) \{)"
+        src = re.sub(pattern, lambda x: x[1] + ", TreeBits awake = ~0ull" + x[2], src)
+        start = src.find("void " + name + "(")
+        if start < 0:
+            continue
+        a = src.index("{", start)
+        end = src.index("\n}\n", a) + 2
+        body = src[a:end]
+        if pfx:
+            pivot = f"{pfx}_pk[k]" if permuted else "k"
+            body = re.sub(r"(for \(int k = [^\n]+\n)",
+                          lambda x: x[1] + f"    if (!live(awake, {pivot})) continue;\n", body)
+            body = re.sub(r"(const int i = " + pfx + r"_rf\[q\][^\n]+\n)",
+                          lambda x: x[1] + f"    if (!live(awake, {pfx + '_pk[i]' if permuted else 'i'})) continue;\n", body)
+            # Factor register loads: inactive rows must never read stale CRB
+            # scratch. Initialize them to the identity instead.
+            for t in range((m.nv + 31)//32):
+                dof = f"p{t}" if permuted else f"lane + {32*t}"
+                body = re.sub(rf"(a{t}_\d+ = d{t} > \d+) \?", rf"\1 && live(awake, {dof}) ?", body)
+                body = re.sub(rf"(g{t} = d{t} >= 0 \? )(.*?)( : 0.f)",
+                              rf"\1(live(awake, {dof}) ? \2 : 1.f)\3", body)
+        if name == "tree_solve_packed":
+            # Each generated straight-line block corresponds to one DOF.
+            par = [int(x) for x in m.dof_parentid]
+            order = nv128.tree(par)
+            pivots = iter(order["leaves_first"] + order["root_first"])
+            body = re.sub(r"  \{ const float d =", lambda _: f"  if (live(awake, {next(pivots)})) {{ const float d =", body)
+        # All RHS loads, including permuted register vectors.
+        body = re.sub(r"(\? )(b\[([^\[\]]+|[^\[\]]*\[[^\]]*\][^\[\]]*)\])", r"\1(live(awake, \3) ? \2 : 0.f)", body)
+        for helper in ("chol_resolve_hp", "hp_solve_packed"):
+            body = body.replace(f"{helper}_vsolve(L, y, lane);", f"{helper}_vsolve(L, y, lane, awake);")
+        # Loop mass factors write finished rows inside their pivot loops.
+        # Supply identity entries for skipped pivots after all input loads.
+        if name.startswith("chol_solve_tree"):
+            layout = st["tl"] if name.endswith("_m") else st["cl"] if name.endswith("_c") else None
+            tri = layout["tri"] if layout else list(range(m.nv*(m.nv+1)//2))
+            rows, cols = [], []
+            for e in tri:
+                i = (math.isqrt(8*e+1)-1)//2
+                rows.append(i)
+                cols.append(e-i*(i+1)//2)
+            table = f"{name}_sleep"
+            declarations = (f"__device__ const unsigned char {table}_r[{len(tri)}] = {{" + ','.join(map(str,rows)) + "};\n" +
+                            f"__device__ const unsigned char {table}_c[{len(tri)}] = {{" + ','.join(map(str,cols)) + "};\n")
+            mark = "  __syncwarp();  // (A and b read: L may alias A)"
+            init = f"\n  for (int e = lane; e < {len(tri)}; e += 32) if (!live(awake, {table}_r[e])) L[e] = {table}_r[e] == {table}_c[e] ? 1.f : 0.f;\n  __syncwarp();"
+            if mark not in body:
+                raise ValueError("missing sparse factor input barrier")
+            body = body.replace(mark, mark + init)
+            # Place tables before the function's declaration.
+            line = src.rfind("\n", 0, start) + 1
+            src = src[:a] + body + src[end:]
+            src = src[:line] + declarations + src[line:]
+        else:
+            src = src[:a] + body + src[end:]
+    if "sur_ridx" in src:
+        src = _edit(src, "        float h = 0.f;\n        for (int r = 0; r < NV; r++) {",
+                    """        if (!live(s.awake,i) || !live(s.awake,j)) {
+          s.L[TRI(i,j)] = i == j ? 1.f : 0.f;
+          continue;
+        }
+        float h = 0.f;
+        for (int r = 0; r < NV; r++) {""")
+        src = _edit(src, "    chol_solve_dense(s.L, s.L, s.lam, lane);",
+                    "    partition<true>(s, lane, s.hdr & 255);\n"
+                    "    block_solve<true,false>(s, s.L, s.lam, lane);")
+    # Calls in simulation/adjoint functions (not helper implementations).
+    src = re.sub(r"(chol_solve_hp\(s\.[^;\n]*?, lane)(\))", r"\1, true, s.awake\2", src)
+    src = re.sub(r"(chol_solve_hp\(s\.[^;\n]*?, lane, false)(\))", r"\1, s.awake\2", src)
+    for name in funcs.keys() - {"chol_solve_hp"}:
+        src = re.sub(r"(" + name + r"\(s\.[^;\n]*?, lane)(\))", r"\1, s.awake\2", src)
+    src = src.replace("chol_solve_tree(A, L, b, lane)", "chol_solve_tree(A, L, b, lane, s.awake)")
     return src
 
 
 def engine(src, m, params, sleeping, sleep_tol, islands, bam):
-    if m.nv > 64:
-        from nablaengine.forest_engine import nv128
-        if nv128.sparse(m):
-            raise ValueError("Wide schedules require packed factors. Set DK_NV128_MCHOL=dense for this build")
-    if m.ntree > 64 or m.neq or m.ntendon or bam is not None:
-        raise ValueError("tree schedules require packed forest (at most 64 trees) without equality, tendon or BAM")
+    if m.ntree > 64 or m.ntendon or bam is not None:
+        raise ValueError("tree schedules require forest (at most 64 trees) without tendon or BAM")
+    if m.neq:
+        import mujoco
+
+        # A joint equality within one tree cannot connect two islands. Sleeping
+        # would additionally need to account for equality forces in wake votes.
+        for e in range(m.neq):
+            if sleeping or m.eq_type[e] != mujoco.mjtEq.mjEQ_JOINT:
+                raise ValueError("tree schedules only support joint equalities with sleeping=False")
+            j1, j2 = m.eq_obj1id[e], m.eq_obj2id[e]
+            if j2 >= 0 and m.body_treeid[m.jnt_bodyid[j1]] != m.body_treeid[m.jnt_bodyid[j2]]:
+                raise ValueError("islands require both equality joints to belong to the same tree")
     if m.opt.noslip_iterations or os.getenv("DK_FOREST_TREE_CHOL", "0") != "0":
         raise ValueError("tree scheduling requires noslip_iterations=0 and DK_FOREST_TREE_CHOL=0")
     if sleeping and not (math.isfinite(sleep_tol) and 1e-37 <= sleep_tol <= 3e38):
         raise ValueError("sleep_tol must be a positive normal FP32 value")
     src = _solves(src, m, sleeping, islands)
-    return _sleep(src, m, params, sleep_tol) if sleeping else src
+    return _sleep(src, m, params, sleep_tol, sleeping == "persistent") if sleeping else src
 
 
 _WAKE = r"""
@@ -395,7 +552,7 @@ def _guard(text):
     return text.replace("&& c_nchild[b] > 0)", "&& c_nchild[b] > 0 && live(s.awake,c_dadr[b]))")
 
 
-def _sleep(src, m, params, tol):
+def _sleep(src, m, params, tol, persistent=False):
     # Move the existing collision phase ahead of the dynamics. AL and A now
     # span collision, so they must not alias the candidate / geom pose scratch.
     overlay = "float AL[NB][3], A[NB][3], F[NB][3], N[NB][3], J[NB][10];"
@@ -410,7 +567,7 @@ def _sleep(src, m, params, tol):
     end = src.index("  PROF(2);", collision) + len("  PROF(2);")
     after_bias = src.index("\n", src.index(" torques(b,", first))
     motion = src[first:after_bias]
-    if any(m.opt.gravity) or (params and "gravity" in params.fields):
+    if not persistent and (any(m.opt.gravity) or (params and "gravity" in params.fields)):
         motion += _BIAS
     else:
         motion = _guard(motion)
@@ -424,7 +581,12 @@ def _sleep(src, m, params, tol):
     crb = _edit(crb, "if (i < NV) {\n      float act", "if (i < NV && live(s.awake,i)) {\n      float act")
     kq = "AKP(i)" if "AKP(i) * s.qpos" in crb else "c_kq[i]"
     wake = _WAKE.replace("@TOL@", f"{tol:.9e}f").replace("@KQ@", kq)
-    src = src[:first] + src[collision:end] + wake + motion + crb + src[end:]
+    if persistent:
+        from . import persistent_sleep
+        collision_code, wake = persistent_sleep.prepare(src[collision:end], wake)
+        src = src[:first] + wake + collision_code + motion + crb + src[end:]
+    else:
+        src = src[:first] + src[collision:end] + wake + motion + crb + src[end:]
     mark = "  partition<false>(s, lane, ncon);"
     src = _edit(
         src,
@@ -471,6 +633,8 @@ def _sleep(src, m, params, tol):
         key = f"const bool body = {b} >= 1 && {b} < NB"
         body = body.replace(key + ";", key + f" && live(s.awake,c_dadr[{b}]);")
     src = prefix + body
+    src = src.replace("const int b = c_gbody[g];\n#if NFIX\n    if (c_fixg[g] >= 0) { geom_pose(g, s.fixq[c_fixg[g]], s.fixx[c_fixg[g]], s.sgx[g]",
+                      "const int b = c_gbody[g]; if (b && !live(s.awake,c_dadr[b])) continue;\n#if NFIX\n    if (c_fixg[g] >= 0) { geom_pose(g, s.fixq[c_fixg[g]], s.fixx[c_fixg[g]], s.sgx[g]")
     src = src.replace(
         "r[k] = b < NB ? s.X[b][k] - s.X[p][k] : 0.f;",
         "r[k] = b >= 1 && b < NB && live(s.awake,i) ? s.X[b][k] - s.X[p][k] : 0.f;",
@@ -494,4 +658,7 @@ def _sleep(src, m, params, tol):
   }""",
     )
     mark = "  adj_compose(s, lane" + (", rec" if "adj_compose(s, lane, rec)" in src else "") + ");  // A8"
-    return _edit(src, mark, mark + _STOP)
+    src = _edit(src, mark, mark + _STOP)
+    if persistent:
+        src = persistent_sleep.finish(src, m, tol)
+    return src

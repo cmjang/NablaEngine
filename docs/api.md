@@ -51,7 +51,7 @@ The CUDA forest engine accepts two independent build options. Both default to
 info = jax_ffi.init(model=m, foot_pairs=fp, sleeping=True, sleep_tol=1e-6, islands=True)
 ```
 
-**Sleeping** checks the whole tree each substep. Every absolute joint velocity
+**Stateless sleeping (`sleeping=True`)** checks the whole tree each substep. Every absolute joint velocity
 must be below `sleep_tol` in the model's velocity units. Collision detection
 still sees its geoms. Any detected contact wakes both participants for that
 substep. Controls, actuator bias, violated joint limits, friction-loss rows,
@@ -73,19 +73,89 @@ does not connect two objects touching the floor. Limit and friction-loss rows
 belong to their tree. The warp factors and solves each connected block using
 the original DOF indices and packed triangle storage. Newton line search and
 convergence remain world-wide so the stopping rule is unchanged. The adjoint
-reconstructs the partition from the recorded contact pairs. The option can
+reconstructs the partition from the recorded contact pairs. For 49–64 DOFs
+with a leading tree larger than 32 DOFs and sleeping off, the register solver
+skips cross-block updates when that tree is isolated. Its adjoint reads the
+resulting block structure directly from the recorded factor. The option can
 save work on many small disconnected trees. Benchmark your model, especially
 if most DOFs form one connected component.
 
-Both options use the one-warp packed solver (up to 128 DOFs and 64 trees).
-For more than 64 DOFs use `DK_NV128_MCHOL=dense` at build time. The
-wide solver keeps the tree mask in 64 bits, then expands each component to
-two 64-bit DOF words for factorization and replay. The first reserved tape word
-retains the limit count. Packed storage at 128 DOFs costs 33,024 bytes per
-triangle. Prefer the ordinary sparse backend for sparse scenes unless profiling
-shows a benefit. See `scripts/forest_schedule_wide_check.py`. Both options require
-`DK_FOREST_LATENCY=0`, `DK_FOREST_TREE_CHOL=0`, and no equality constraints,
-tendons, BAM actuators or noslip pass. See `scripts/forest_schedule_check.py`
+Both options support up to 128 DOFs, 128 bodies (including world), and 64 trees.
+Above 64 DOFs, sleeping supports the default sparse mass factor
+(`DK_NV128_MCHOL=loop`) and sparse Newton factor, including compact `SimN`,
+`Hand::big` overflow, and `contact_surrogate=True`. Sparse solves retain their
+native ordering and tape layouts; sleeping pivots are skipped. On this path,
+`islands=True` groups contact assembly by connected trees; factorization retains
+the static sparse pattern rather than repacking dynamic components. The
+optional dense backend still expands each component into two 64-bit DOF words.
+The first reserved tape word retains the wide limit count, followed by the
+64-bit awake mask. The diagnostic sparse `DK_NV128_MCHOL=straight` mode does
+not support sleeping. In the legacy boolean mode, objects supported by floor
+contacts or loaded by gravity remain awake. Its VJP parity with sleeping
+disabled applies to awake output seeds, since that mode stops state derivatives.
+
+**Persistent equilibrium sleeping (Torch CUDA)** is selected explicitly:
+
+```python
+info = torch_ffi.init(model=m, foot_pairs=fp,
+                      sleeping="persistent", sleep_tol=0.01)
+com = torch.zeros((batch, info["com_words"]), device="cuda")
+state = torch_ffi.sleep_state(com, reset=True, min_awake=10)
+# Keep this same com buffer across forward/step calls.
+q, v, warm, info_step = torch_ffi.forward(q, v, warm, ctrl, friction, com)
+counters = state["counter"]  # (batch, ntree), float32 integers
+```
+
+The final `info["sleep_state_words"]` floats of each `com` row contain the
+configuration, counters, saved island bitsets, and previous state. Physics
+parameters keep their original offsets, **before** this suffix; do not pack
+parameters using `com[:, -param_words:]` in this mode. A zero-initialized suffix
+starts every tree awake with a default minimum of ten substeps. `sleep_state`
+returns views; use `reset=True` for a new rollout or after changing static
+geometry, gravity, or other physical parameters. Each independent rollout
+owns its `com` buffer. Forward mutates the suffix on the current CUDA stream;
+do not share it between concurrent rollouts. JAX's immutable interface does
+not currently expose this mode.
+
+At each substep's end, quiet awake trees advance their counters from
+`-min_awake` toward `-1`. Nonzero controls, actuator bias, external wrenches,
+limit violations, friction-loss rows, or velocities outside `sleep_tol` reset
+the counter. Contact-connected trees record a common island bitset. When all
+members are ready, the island transitions to counter zero (asleep), zeros
+velocity and warm starts, and holds position on subsequent substeps. A second
+taped mask records velocity zeroing at this transition for exact adjoint replay.
+Decode persistent tapes with `tape.decode(..., sleeping="persistent")`. Gravity and static support
+contacts do not wake it. Collision skips pairs with no awake dynamic endpoint;
+smooth dynamics, solver pivots, and integration skip sleeping trees. Kinematics
+and broad-phase bookkeeping still run to detect awake/asleep contact.
+
+An awake dynamic contact or an explicit pose/velocity/control/wrench change
+wakes the entire saved island. Collision repeats until the wake mask stops
+changing, restoring floor contacts and contacts among newly awakened objects
+before solving that same substep. Sleeping decisions are discrete: reverse
+replays the taped awake mask, passes sleeping position cotangents unchanged,
+and zeros their velocity cotangents. The ordinary awake adjoint, including
+wide sparse contact surrogates, remains active on awakened trees. `step` saves
+a copy of `com` for autograd so later sleep-state updates cannot alter replay.
+
+`scripts/forest_persistent_sleep_check.py` verifies gravity settling, stack
+wake, support removal, sleeping adjoints, and forward/VJP wake parity. Run
+persistent `--save /tmp/rest.pt` followed in a separate process by
+`--baseline --reference /tmp/rest.pt`; add `--wide` to both for the 118-DOF,
+79-body sparse scene, or `--benchmark` for 4096 worlds, four substeps, and ten
+Newton iterations. The wide fixture uses SAT box contacts (native CCD disabled),
+because native box-box CCD and `contact_surrogate` currently have incompatible
+source-generation hooks. `--loads` also tests external-wrench wake-up;
+`--terrain` replaces the plane with a static terrain box. Non-benchmark runs
+check transition VJPs, multi-step autograd, and compiled mutation semantics.
+See [measured RTX 3090 results](persistent_sleep_benchmark.md).
+
+See `scripts/forest_schedule_wide_check.py` and
+`scripts/forest_schedule_sparse_check.py`. Both options require
+`DK_FOREST_LATENCY=0`, `DK_FOREST_TREE_CHOL=0`, and no tendons, BAM actuators
+or noslip pass. With sleeping off, islands support joint equalities confined
+to one tree, including paired gripper fingers. Sleeping excludes all equality
+constraints. See `scripts/forest_schedule_check.py`
 for reproducible checks.
 
 ## Shapes
