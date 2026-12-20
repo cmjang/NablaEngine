@@ -100,7 +100,8 @@ def core_text():
         if body.count(old) != 1:
             raise RuntimeError(f"cylccd: {old!r} not once in ccd.DEVICE's GJK")
         body = body.replace(old, new)
-    body = re.sub(r"\bEPA_(ITERATIONS|NV|NF|NH)\b", r"CY_EPA_\1", body)
+    body = re.sub(r"\bEPA_(ITERATIONS|NV|NF|NH|NHC|STK)\b", r"CY_EPA_\1", body)
+    body = body.replace("CV_GJK_HERE", "1")  # (MuJoCo C's gjkIntersect under CV_EPA_C: the mesh / cylinder path only)
     return body
 
 
@@ -124,8 +125,17 @@ MESH_SUPPORT = r"""#if CY_HAS_MESH
     } else {
       const int* gr = c_mgraph + ga;
       const int numvert = gr[0], vert_edgeadr = 2, vert_globalid = 2 + numvert, edge_localid = 2 + 2 * numvert;
-      int prev = -1, imax = g.index > -1 ? g.index : 0;
-      int q = va + gr[vert_globalid + imax];
+      // MuJoCo C 3.17's start (forest_engine.convex: the grid cell's extreme vertex, or the cached one if as far)
+      const int cx = (ld.x > 0.4f) - (ld.x < -0.4f) + 1, cy = (ld.y > 0.4f) - (ld.y < -0.4f) + 1,
+                cz = (ld.z > 0.4f) - (ld.z < -0.4f) + 1;
+      const int seed = c_mextrema[27 * g.mesh + cx * 9 + cy * 3 + cz];
+      int prev = -1, imax = seed;
+      int q = va + gr[vert_globalid + seed];
+      if (g.index > -1) {
+        const int qc = va + gr[vert_globalid + g.index];
+        if (!(dt3(ld, mk3(c_mvert[3 * q], c_mvert[3 * q + 1], c_mvert[3 * q + 2]))
+              > dt3(ld, mk3(c_mvert[3 * qc], c_mvert[3 * qc + 1], c_mvert[3 * qc + 2])))) { imax = g.index; q = qc; }
+      }
       max_dist = dt3(ld, mk3(c_mvert[3 * q], c_mvert[3 * q + 1], c_mvert[3 * q + 2]));
       while (imax != prev) {  // hill-climb until no change
         prev = imax;
@@ -743,7 +753,12 @@ __device__ void cy_pair(CGeom g1, CGeom g2, Sink& o, CyRec* rec, bool use) {
     if (pt.status) {
       dist = r.dist; x1 = r.x1; x2 = r.x2;  // (the origin on the boundary: not penetrating)
     } else {
-      midx = face_rec ? cy_face_rec(*rec, g1, g2, pt) : cv_epa(tol, CY_EPA_ITERATIONS, pt, g1, g2, is_discrete(g1.type, g2.type));
+      midx = face_rec ? cy_face_rec(*rec, g1, g2, pt) :
+#if CV_EPA_C
+                                       cv_epa_c(tol, CY_EPA_ITERATIONS, pt, g1, g2, is_discrete(g1.type, g2.type));
+#else
+                                       cv_epa(tol, CY_EPA_ITERATIONS, pt, g1, g2, is_discrete(g1.type, g2.type));
+#endif
       if (midx == -1) dist = CV_FLOAT_MAX;
       else dist = epa_witness(pt, midx, &x1, &x2);
       efid = midx;
@@ -793,7 +808,9 @@ __device__ void cy_pair(CGeom g1, CGeom g2, Sink& o, CyRec* rec, bool use) {
   float nrm[3] = {nv.x, nv.y, nv.z}, fr[9];
   make_frame(nrm, fr);
   for (int i = 0; i < nc; i++) {
-    const float di = nc > 1 ? dists[i] : dist;
+    // a clipped single point keeps the clip's depth, as MuJoCo C 3.17 (gjk.c witnessOnFace; MuJoCo Warp takes the
+    // GJK/EPA depth): mb.cset == 1 when the clip produced the points
+    const float di = nc > 1 || mb.cset == 1 ? dists[i] : dist;
     if (di < 0.f) sink_put(o, i, di, 0.5f * (w1[i] + w2[i]) + origin, nrm, fr);
   }
 }

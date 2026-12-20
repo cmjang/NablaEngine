@@ -4,10 +4,10 @@ contact from the witness points; collision_primitive.py: plane_convex), written 
 order of operations, so that the contacts agree with MuJoCo Warp's up to float rounding (pairs ordered as MuJoCo's
 collision table: plane, sphere, capsule, box before mesh; margin and gap 0)."""
 import mujoco
-import numpy as np
+
+from nablaengine.g1_engine.mesh_tables import MESH_LAYOUT, constants as constants, layout as layout, mesh_tables
 
 MESH = 4
-from nablaengine.g1_engine.mesh_tables import MESH_LAYOUT, constants, layout, mesh_tables
 
 
 def header(m, geoms):
@@ -97,8 +97,8 @@ DEVICE = r"""
 #define CV_MIN_DIST3 1e-10f
 #define CV_MIN_DIST4 1e-17f
 #define CV_MIN_EPATOL 1e-7f
-#define CV_FACE_TOL 0.99605140f  // cos(0.0889)
-#define CV_EDGE_TOL 0.08878295f  // sin(0.0889)
+#define CV_FACE_TOL 0.996f   // MuJoCo C 3.17 mjFACE_TOL (MuJoCo Warp: cos(0.0889) = 0.99605140; between the two, about
+#define CV_EDGE_TOL 0.0888f  // 5.09 to 5.13 degrees of tilt, C clips face against face and Warp does not); mjEDGE_TOL
 #define CV_INTERSECT_TOL 0.0000003f
 #define EPA_NV (10 + 2 * CCD_ITERATIONS)  // polytope vertices (pairs: geom 1, geom 2)
 #define EPA_NF (6 + 5 * CCD_ITERATIONS)   // faces (MJ_MAX_EPAFACES = 5)
@@ -160,7 +160,15 @@ __device__ SupportPoint cv_support(const CGeom& g, f3 dir) {
   } else {
     const int* gr = c_mgraph + ga;
     const int numvert = gr[0], vert_edgeadr = 2, vert_globalid = 2 + numvert, edge_localid = 2 + 2 * numvert;
-    int prev = -1, imax = g.index > -1 ? g.index : 0;
+    // the start of MuJoCo C 3.17 (mjc_hillclimbSupport): the extreme vertex of the direction's 3x3x3 grid cell, or the
+    // cached vertex when that is at least as far (MuJoCo Warp starts at the cached vertex or vertex 0). On a face
+    // normal to the direction its vertices tie, and the start decides which one the climb ends on
+    const int cx = (ld.x > 0.4f) - (ld.x < -0.4f) + 1, cy = (ld.y > 0.4f) - (ld.y < -0.4f) + 1,
+              cz = (ld.z > 0.4f) - (ld.z < -0.4f) + 1;
+    const int seed = c_mextrema[27 * g.mesh + cx * 9 + cy * 3 + cz];
+    int prev = -1, imax = seed;
+    if (g.index > -1 && !(dt3(ld, mvert(g.mesh, gr[vert_globalid + seed]))
+                          > dt3(ld, mvert(g.mesh, gr[vert_globalid + g.index])))) imax = g.index;
     max_dist = dt3(ld, mvert(g.mesh, gr[vert_globalid + imax]));
     while (imax != prev) {  // hill-climb until no change
       prev = imax;

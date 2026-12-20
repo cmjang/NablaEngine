@@ -8,7 +8,7 @@ MESH_LAYOUT = (
     ("c_gmesh", "i", "ng"), ("c_mvadr", "i", "nm"), ("c_mvnum", "i", "nm"), ("c_mgadr", "i", "nm"),
     ("c_mpadr", "i", "nm"), ("c_mpnum", "i", "nm"), ("c_mvert", "f", "nv3"), ("c_mgraph", "i", "ngr"),
     ("c_mpnorm", "f", "np3"), ("c_mpvadr", "i", "np"), ("c_mpvnum", "i", "np"), ("c_mpvert", "i", "npv"),
-    ("c_mpmadr", "i", "nv"), ("c_mpmnum", "i", "nv"), ("c_mpmap", "i", "npm"),
+    ("c_mpmadr", "i", "nv"), ("c_mpmnum", "i", "nv"), ("c_mpmap", "i", "npm"), ("c_mextrema", "i", "nm27"),
 )
 
 
@@ -52,10 +52,14 @@ def mesh_tables(m, geoms):
             t["c_mpmnum"].append(n)
             t["c_mpmap"] += list(m.mesh_polymap[a:a + n])
             npm += n
+        # MuJoCo C 3.17's hill-climb seeds (mesh_extrema: the graph's local vertex id of the extreme vertex in each of
+        # 3x3x3 directions); older MuJoCo has none: vertex 0, MuJoCo Warp's start
+        ex = getattr(m, "mesh_extrema", None)
+        t["c_mextrema"] += list(ex[k]) if ex is not None else [0] * 27
         nv += vn
         npoly += pn
     sizes = dict(ng=len(geoms), nm=len(used), nv3=3 * nv, ngr=max(ng, 1), np3=3 * npoly, np=npoly, npv=npv, nv=nv,
-                 npm=npm)
+                 npm=npm, nm27=27 * len(used))
     if not t["c_mgraph"]:
         t["c_mgraph"] = [0]
     poly_max = max(t["c_mpvnum"]) if t["c_mpvnum"] else 0

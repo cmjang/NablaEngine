@@ -672,14 +672,17 @@ __device__ __forceinline__ float plane_point(const float* p1, const float* n, co
   return dist;
 }
 
-// the frame of a plane-capsule contact: rows n, b = the capsule axis projected on the plane and normalized (make_frame's
-// basis vector where the projection is shorter than 0.5), n x b; returns the projection's length
+// the frame of a plane-capsule contact: rows n, b = the capsule axis projected on the plane and normalized, n x b;
+// returns the projection's length. MuJoCo C (mjc_PlaneCapsule, mju_makeFrame) keeps the projected axis at every tilt:
+// its 0.5 test is on the axis before the projection, which has length 1. MuJoCo Warp tests the projection and falls
+// back to make_frame's basis below 0.5, which turns the friction pyramid of a capsule tilted more than 60 degrees.
+// Below 1e-6 the projection has no direction in float32 (an upright capsule) and make_frame's basis is used.
 __device__ __forceinline__ float plane_capsule_frame(const float* n, const float* axis, float* fr) {
   float na = dot3_rn(n, axis), b[3];
   for (int k = 0; k < 3; k++) b[k] = RFMS(n[k], na, axis[k]);
   float bn = sqrtf(dot3_rn(b, b));
   if (bn > 0.f) for (int k = 0; k < 3; k++) b[k] /= bn;
-  if (bn < 0.5f) {
+  if (bn < 1e-6f) {
     b[0] = 0.f; b[1] = 0.f; b[2] = 0.f;
     if (-0.5f < n[1] && n[1] < 0.5f) b[1] = 1.f; else b[2] = 1.f;
   }
@@ -699,13 +702,15 @@ __device__ __forceinline__ void capsule_end(const float* p, const float* axis, f
 
 // sphere-capsule (MuJoCo Warp's sphere_capsule): the closest point pt = a + t ab of the capsule's segment (centre p2,
 // unit axis, half length hl; a = p2 - hl axis, ab = 2 hl axis) to the sphere's centre p1, t = clamp(raw, 0, 1),
-// raw = ap . ab / gam with ap = p1 - a and MuJoCo Warp's regularizer gam = ab . ab + 1e-6; returns raw
+// raw = ap . ab / gam with ap = p1 - a and gam = max(ab . ab, 1e-30); returns raw
 __device__ __forceinline__ float segment_point(const float* p1, const float* p2, const float* axis, float hl, float* a,
                                                float* ab, float* ap, float* gam, float* t, float* pt) {
   for (int k = 0; k < 3; k++) {
     a[k] = RFMS(axis[k], hl, p2[k]); ab[k] = RMUL(RMUL(2.f, axis[k]), hl); ap[k] = RSUB(p1[k], a[k]);
   }
-  *gam = RADD(dot3_rn(ab, ab), 1e-6f);
+  // MuJoCo Warp adds 1e-6 here; MuJoCo C projects exactly (mjc_SphereCapsule), and for a short capsule the constant
+  // moves the contact along the axis (0.25% of the length at 2 cm). The floor only guards a capsule of zero length.
+  *gam = fmaxf(dot3_rn(ab, ab), 1e-30f);
   float raw = dot3_rn(ap, ab) / *gam;
   *t = fminf(fmaxf(raw, 0.f), 1.f);
   for (int k = 0; k < 3; k++) pt[k] = RFMA(*t, ab[k], a[k]);
@@ -868,7 +873,18 @@ __device__ void capsule_box(S& s, int pair, const float* cp, const float* axisw,
       dif[j] += bs[j] * x1;
       int ct = s1 * 3 + s2;
       float dsq = dot3(dif, dif);
-      if (dsq < bestdist - 1e-15f) {
+      bool take = dsq < bestdist - 1e-15f;
+      if (cltype >= 0 && cltype / 3 == 1 && ct / 3 == 1 && fabsf(dsq - bestdist) <= 1e-6f * bestdist) {
+        // two box edges at the same distance within float32 rounding (a capsule parallel to a face that it overhangs
+        // on both sides): exact arithmetic picks the edge the capsule leans towards, which is the one a second contact
+        // starts from; the first one found may be the other, and the second contact is then lost (MuJoCo C in float64
+        // returns both)
+        const int co = (axisdir ^ clcorner) & (7 - (1 << cledge));
+        const int cn = (axisdir ^ (i + (1 << j) * (ct / 6))) & (7 - (1 << j));
+        const bool ho = co == 1 || co == 2 || co == 4, hn = cn == 1 || cn == 2 || cn == 4;
+        if (ho != hn) take = hn;
+      }
+      if (take) {
         bestdist = dsq; bestseg = x2; bestbox = x1;
         clcorner = i + (1 << j) * (ct / 6); cledge = j; cltype = ct;
       }

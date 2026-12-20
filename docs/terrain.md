@@ -281,6 +281,38 @@ shared element IDs and is unavailable with banks. Banks use the Torch uploader.
 `z_cull=True` independently enables two extra float32 bounds per static element.
 It rejects disjoint robot bounding spheres and finite ray segments before detailed
 tests. The lower bound stays open for heightfields to preserve below-base contacts.
-This option primarily helps vertically stacked scenes. Both options default to false.
+This primarily helps vertically stacked scenes. Torch enables it by default for
+new forest builds with `mode="native"` and `geoms="body"`. Set `z_cull=False`
+to disable it. Terrain banks remain opt-in.
+
+Torch terrain builds support compact grids independently of z-culling.
+The uploader accepts a shared list of static
+boxes covering every occupied grid cell. For grids with at least 4096 cells,
+the uploader stores these boxes once and crops the local cell index to the
+other elements. The slab stays finite. Cell origin, element IDs, boundary
+padding and candidate order are preserved. Use `set_terrain(..., compact=False)`
+for a dense reference. Rebuild Torch artifacts if the terrain ABI differs or
+the control schedule, compact grid metadata or native reduction symbol is missing.
+Terrain ABI 6 adds the 27 mesh support search seeds per hull to the device
+pointer table. Recompile artifacts built with earlier layouts, including
+those for terrain banks. Saved terrain files without the seed table can
+still be uploaded. The uploader derives the seeds from the hull vertices.
+
 Kinematic slot counts range from 0 to 256, using the original 16-bit element field.
 Surface velocity and material gradients require additional per-slot shared storage.
+
+## Compact link forces in Torch
+
+```python
+q, v, warm, raw = ffi.step(q, v, warm, u, friction, com, contacts=True, substeps=4)
+links = ffi.reduce_contacts(raw, pair_to_slot, num_slots=9, substeps=4, peaks=True)
+```
+
+Build with `contact_forces="substeps"`. Map both model pairs and virtual
+terrain pairs using a contiguous CUDA int64 vector. Negative and out-of-range
+slots are ignored. The signed world force sum `force_xyz` has shape
+`(batch, substeps, links, 3)`. Optional `peak_pos` and `peak_normal` have
+shape `(batch, links, 3)` and select the first contact with maximum force
+magnitude across the interval. Empty links yield zeros. The kernel sums in
+contact table order. Parallel scatter operations can round differently.
+Differentiable inputs use Torch operations to preserve contact gradients.

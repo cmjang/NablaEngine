@@ -41,6 +41,16 @@ def cell_tops(terrain, pk):
     tops = np.asarray(tops + [0.0], np.float64)
     nx, ny = int(pk["grid"][3]), int(pk["grid"][4])
     start, items = pk["cell_start"], pk["cell_items"]
+    if start[0] < 0:
+        # One shared top outside the cropped rectangle, followed by local
+        # cell tops including the covering boxes. See cast_terrain.
+        ng = -int(start[0])
+        base = tops[items[:ng]].max() + 1e-4
+        out = np.full(int(start[5]) * int(start[6]) + 1, base, np.float32)
+        for c, (lo, hi) in enumerate(zip(start[7:-1], start[8:], strict=True), 1):
+            if hi > lo:
+                out[c] = max(base, tops[items[lo:hi]].max() + 1e-4)
+        return out
     out = np.full(nx * ny, -1e30, np.float32)
     for c in range(nx * ny):
         if start[c + 1] > start[c]:
@@ -83,7 +93,7 @@ class SceneRays:
             desc = []
             for scene, tensors in zip(_uploaded["scenes"], _uploaded["uploads"], strict=True):
                 entry = _Scene()
-                self._bind(entry, scene, scene.pack(_uploaded["cell"]), tensors)
+                self._bind(entry, scene, scene.pack(_uploaded["cell"], compact=_uploaded.get("compact", False)), tensors)
                 desc.append(bytes(entry))
             ids = _uploaded["ids"]
             if ids is None:

@@ -1482,6 +1482,12 @@ __global__ void k_adjoint(int nw, int nsub, const float* tape, const float* fric
   Adj& s = *reinterpret_cast<Adj*>(dk_smem);
   const int lane = threadIdx.x & 31, w = blockIdx.x;  // (& 31: see host.py k_substep)
   if (w >= nw) return;
+#ifdef DK_CTRL_GW
+  const bool scheduled = nsub < 0;
+  if (scheduled) nsub = -nsub;
+#else
+  constexpr bool scheduled = false;
+#endif
 #ifdef DK_PROFILE
   if (lane < NAPROF) s.aprof[lane] = 0;
 #endif
@@ -1495,20 +1501,41 @@ __global__ void k_adjoint(int nw, int nsub, const float* tape, const float* fric
   load_fixtures(s, com, w, lane);
   if (lane == 0) s.fric = fric ? fric[w] : 0.f;
 #if DK_ADJ_CLAMP_KV == 2
-  for (int i = lane; i < NU; i += 32) s.u[i] = ctrl[(size_t)w * NU + i];
+  if (!scheduled) for (int i = lane; i < NU; i += 32) s.u[i] = ctrl[(size_t)w * NU + i];
   if (lane == 0) s.soft = clamp_soft;
 #endif
   }
   if (DK_ADJ_WARPS == 2) __syncthreads(); else __syncwarp();
   APROF(APROF_IO);
   for (int k = nsub - 1; k >= 0; k--) {
+    if (scheduled) {
+      if (threadIdx.x < 32) for (int i = lane; i < NU; i += 32) {
+        s.ubar[i] = 0.f;
+#if DK_ADJ_CLAMP_KV == 2
+        s.u[i] = ctrl[((size_t)w * nsub + k) * NU + i];
+#endif
+      }
+      if (DK_ADJ_WARPS == 2) __syncthreads(); else __syncwarp();
+    }
     const size_t r = (size_t)w * nsub + k;
     adj_substep(s, tape + r * REC_WORDS, lane, dbg ? dbg + r * DBG_WORDS : nullptr,
-                ctrl ? ctrl + (size_t)w * NU : nullptr);
+                ctrl ? ctrl + (scheduled ? r : (size_t)w) * NU : nullptr);
+#ifdef DK_CTRL_GW
+    if (scheduled) {
+      if (DK_ADJ_WARPS == 2) __syncthreads(); else __syncwarp();
+      const size_t stride = DK_CTRL_GW + (nsub - 1) * NU;
+      if (threadIdx.x < 32) for (int i = lane; i < NU; i += 32)
+        gctrl[w * stride + k * NU + i] = s.ubar[i];
+    }
+#endif
   }
   if (threadIdx.x >= 32) return;
   for (int i = lane; i < NQ; i += 32) gq_in[(size_t)w * NQ + i] = s.qbar[i];
   for (int i = lane; i < NV; i += 32) gv_in[(size_t)w * NV + i] = s.vbar[i];
+  // The parameter/terrain hooks below use the original row stride and start at NU.
+  // Shift those stores past this world's extra controls and all preceding ones.
+  if (scheduled) gctrl += (size_t)(w + 1) * (nsub - 1) * NU;
+  else
   for (int i = lane; i < NU; i += 32) gctrl[(size_t)w * NU + i] = s.ubar[i];
   if (lane == 0) info[w] = s.flags;
 #ifdef DK_PROFILE

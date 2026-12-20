@@ -86,12 +86,22 @@ __device__ __forceinline__ f3 rtmul(const float* R, f3 v) {
 #define CV_MIN_DIST3 1e-10f
 #define CV_MIN_DIST4 1e-17f
 #define CV_MIN_EPATOL 1e-7f
-#define CV_FACE_TOL 0.99605140f  // cos(0.0889)
-#define CV_EDGE_TOL 0.08878295f  // sin(0.0889)
+#define CV_FACE_TOL 0.996f   // MuJoCo C 3.17 mjFACE_TOL (MuJoCo Warp: cos(0.0889) = 0.99605140; between the two, about
+#define CV_EDGE_TOL 0.0888f  // 5.09 to 5.13 degrees of tilt, C clips face against face and Warp does not); mjEDGE_TOL
 #define CV_INTERSECT_TOL 0.0000003f
 #define EPA_NV (10 + 2 * EPA_ITERATIONS)  // polytope vertices (pairs: geom 1, geom 2)
 #define EPA_NF (6 + 5 * EPA_ITERATIONS)   // faces (MJ_MAX_EPAFACES = 5)
 #define EPA_NH 24                         // horizon edges (MJ_MAX_EPAHORIZON)
+#ifndef CV_EPA_C
+#define CV_EPA_C 1  // EPA as MuJoCo C 3.17 (gjk.c epa: adjacency, horizon from the closest face, swap-deleting map)
+#endif
+#define EPA_NHC (24 + (EPA_ITERATIONS > 35 ? EPA_ITERATIONS - 35 : 0))  // MuJoCo C's horizon.maxedges
+#if CV_EPA_C
+#define CV_EPA_C_WARM g1.index = i1; g2.index = i2;  // (C: every support call moves the mesh's warm start)
+#else
+#define CV_EPA_C_WARM
+#endif
+#define EPA_STK 128  // cv_epa_c's horizon search depth (deeper: treated as C's horizon overflow)
 #define FACE_DELETED 0x80000000u
 #define FACE_INVALID 0x40000000u
 
@@ -263,6 +273,50 @@ __device__ __forceinline__ void subdistance(int n, const f3* s, float* l) {
 
 __device__ __forceinline__ bool is_discrete(int t1, int t2) { return (t1 == 3 || t1 == 4) && (t2 == 3 || t2 == 4); }
 
+#if CV_EPA_C && CV_GJK_HERE
+// MuJoCo C 3.17's gjkIntersect: once GJK has a tetrahedron and no distance is wanted (cutoff 0), C replaces the face
+// nearest the origin's opposite vertex until the origin is inside, swapping two vertices each time to keep the
+// orientation; EPA then starts from this tetrahedron in this order. 1 in contact, 0 separated, -1 inconclusive.
+__device__ __forceinline__ float cv_signed_distance(f3* nrm, f3 v1, f3 v2, f3 v3) {
+  f3 n = cr3(v3 - v1, v2 - v1);
+  const float n2 = dt3(n, n);
+  if (n2 > CV_MINVAL2 && n2 < 1e20f) { n = n / sqrtf(n2); *nrm = n; return dt3(n, v1); }
+  *nrm = n;
+  return CV_FLOAT_MAX;
+}
+__device__ int cv_gjk_intersect(int iters, CGeom& g1, CGeom& g2, f3* sx, f3* sx1, f3* sx2, int* si1, int* si2, int* kk) {
+  int s[4] = {0, 1, 2, 3};
+  for (int k = *kk; k < iters; k++) {
+    f3 nr[4];
+    float d[4];
+    d[0] = cv_signed_distance(&nr[0], sx[s[2]], sx[s[1]], sx[s[3]]);
+    d[1] = cv_signed_distance(&nr[1], sx[s[0]], sx[s[2]], sx[s[3]]);
+    d[2] = cv_signed_distance(&nr[2], sx[s[1]], sx[s[0]], sx[s[3]]);
+    d[3] = cv_signed_distance(&nr[3], sx[s[0]], sx[s[1]], sx[s[2]]);
+    if (d[3] == 0.f || d[2] == 0.f || d[1] == 0.f || d[0] == 0.f) { *kk = k; return -1; }
+    int i = d[0] < d[1] ? 0 : 1, j = d[2] < d[3] ? 2 : 3;
+    const int index = d[i] < d[j] ? i : j;
+    if (d[index] > 0.f) {
+      f3 t[4], t1[4], t2[4];
+      int u1[4], u2[4];
+      for (int m = 0; m < 4; m++) { t[m] = sx[s[m]]; t1[m] = sx1[s[m]]; t2[m] = sx2[s[m]]; u1[m] = si1[s[m]]; u2[m] = si2[s[m]]; }
+      for (int m = 0; m < 4; m++) { sx[m] = t[m]; sx1[m] = t1[m]; sx2[m] = t2[m]; si1[m] = u1[m]; si2[m] = u2[m]; }
+      *kk = k;
+      return 1;
+    }
+    const int w = s[index];
+    SupportPoint q1 = cv_support(g1, nr[index]), q2 = cv_support(g2, -nr[index]);
+    sx1[w] = q1.point; g1.index = q1.cached; si1[w] = q1.vidx;
+    sx2[w] = q2.point; g2.index = q2.cached; si2[w] = q2.vidx;
+    sx[w] = q1.point - q2.point;
+    if (dt3(nr[index], sx[w]) < 0.f) { *kk = k; return 0; }
+    i = (index + 1) & 3; j = (index + 2) & 3;
+    const int sw = s[i]; s[i] = s[j]; s[j] = sw;
+  }
+  *kk = iters;
+  return -1;
+}
+#endif
 // GJK (MuJoCo Warp's gjk), cutoff 0 or the capsule / sphere radii
 __device__ void cv_gjk(float tol, int iters, CGeom& g1, CGeom& g2, f3 x1_0, f3 x2_0, float cutoff, bool disc,
                        GJKResult& r) {
@@ -274,10 +328,17 @@ __device__ void cv_gjk(float tol, int iters, CGeom& g1, CGeom& g2, f3 x1_0, f3 x
   float epsilon = disc ? 0.f : 0.5f * tol * tol, min_norm = disc ? CV_MINVAL : tol;
   f3 x_k = x1_0 - x2_0;
   float xnorm = sqrtf(dt3(x_k, x_k)), xnorm_prev = 0.f;
+#if CV_EPA_C && CV_GJK_HERE
+  bool backup = cutoff == 0.f;  // (C: gjkIntersect when no distance is wanted)
+#endif
   for (int it = 0; it < iters; it++) {
     if (xnorm < min_norm || fabsf(xnorm_prev - xnorm) < CV_MINVAL) break;
     f3 dir_neg = x_k / xnorm;  // (_gjk_support: direction tuning for discrete geoms)
+#if CV_EPA_C && CV_GJK_HERE
+    if (false) {  // (MuJoCo C has no such tuning)
+#else
     if (disc && xnorm < 1e-4f) {
+#endif
       if (n == 2) {
         f3 edge = simplex[1] - simplex[0];
         float e2 = dt3(edge, edge);
@@ -306,6 +367,24 @@ __device__ void cv_gjk(float tol, int iters, CGeom& g1, CGeom& g2, f3 x1_0, f3 x
         r.separated = true; r.dim = 0; r.dist = CV_FLOAT_MAX; r.index1 = g1.index; r.index2 = g2.index; return;
       }
     }
+#if CV_EPA_C && CV_GJK_HERE
+    if (n == 3 && backup) {
+      int k = it;
+      const int ret = cv_gjk_intersect(iters, g1, g2, simplex, simplex1, simplex2, si1, si2, &k);
+      if (ret == 1) {
+        r.separated = false; r.dist = 0.f; r.dim = 4; r.x1 = x1_0; r.x2 = x2_0;
+        for (int i = 0; i < 4; i++) {
+          r.simplex[i] = simplex[i]; r.simplex1[i] = simplex1[i]; r.simplex2[i] = simplex2[i];
+          r.sidx2[i] = si2[i]; r.sidx1[i] = si1[i];  // (written apart from the tail's line, which cylccd rewrites)
+        }
+        r.index1 = g1.index; r.index2 = g2.index;
+        return;
+      }
+      if (ret == 0) { r.separated = true; r.dim = 0; r.dist = CV_FLOAT_MAX; r.index1 = g1.index; r.index2 = g2.index; return; }
+      it = k;
+      backup = false;
+    }
+#endif
     subdistance(n + 1, simplex, l);
     n = 0;
     for (int i = 0; i < 4; i++) {
@@ -455,8 +534,11 @@ __device__ void polytope2(Polytope& pt, GJKResult& r, CGeom& g1, CGeom& g2) {
   pt.vidx[0] = r.sidx1[0]; pt.vidx[1] = r.sidx2[0]; pt.vidx[2] = r.sidx1[1]; pt.vidx[3] = r.sidx2[1];
   int i1, i2;
   epa_support(pt, 2, g1, g2, d1 / nm3(d1), &i1, &i2);
+  CV_EPA_C_WARM
   epa_support(pt, 3, g1, g2, d2 / nm3(d2), &i1, &i2);
+  CV_EPA_C_WARM
   epa_support(pt, 4, g1, g2, d3 / nm3(d3), &i1, &i2);
+  CV_EPA_C_WARM
   const int F[6][3] = {{0, 2, 3}, {0, 4, 2}, {0, 3, 4}, {1, 3, 2}, {1, 2, 4}, {1, 4, 3}};
   for (int f = 0; f < 6; f++)
     if (attach_face(pt, f, F[f][0], F[f][1], F[f][2]) < CV_MIN_DIST2) {
@@ -481,11 +563,18 @@ __device__ void polytope3(Polytope& pt, const GJKResult& r, CGeom& g1, CGeom& g2
   }
   int i1, i2;
   epa_support(pt, 3, g1, g2, -n, &i1, &i2);
+  CV_EPA_C_WARM
   epa_support(pt, 4, g1, g2, n, &i1, &i2);
+  CV_EPA_C_WARM
   f3 v1 = r.simplex[0], v2 = r.simplex[1], v3 = r.simplex[2], v4 = pt.vert[6] - pt.vert[7], v5 = pt.vert[8] - pt.vert[9];
   if (tri_point_intersect(v1, v2, v3, v4)) { pt.status = 3; return; }
   if (tri_point_intersect(v1, v2, v3, v5)) { pt.status = 4; return; }
+#if CV_EPA_C  // (C: the supports along n and -n off the triangle's plane; its missing-origin test reads a distance
+  // mjc_ccd has set to 0. Here v4 is the support along -n and v5 along n: C names them the other way round)
+  if (dt3(n, v5 - v1) < CV_MIN_EPATOL || dt3(-n, v4 - v1) < CV_MIN_EPATOL) { pt.status = 5; return; }
+#else
   if (r.dist > 1e-5f && !test_tetra(v1, v2, v3, v4) && !test_tetra(v1, v2, v3, v5)) { pt.status = 5; return; }
+#endif
   const int F[6][3] = {{4, 0, 1}, {4, 2, 0}, {4, 1, 2}, {3, 1, 0}, {3, 0, 2}, {3, 2, 1}};
   for (int f = 0; f < 6; f++)
     if (attach_face(pt, f, F[f][0], F[f][1], F[f][2]) < CV_MIN_DIST3) { pt.status = 6 + f; return; }
@@ -509,7 +598,7 @@ __device__ void polytope4(Polytope& pt, GJKResult& r) {
     else if (f > 1) idx = dist[f] < dist[idx] ? f : idx;
   }
   if (!test_tetra(r.simplex[0], r.simplex[1], r.simplex[2], r.simplex[3])) {
-    if (dist[idx] > CV_MINVAL) { pt.status = 12; return; }
+    if (CV_EPA_C || dist[idx] > CV_MINVAL) { pt.status = 12; return; }  // (C: mjEPA_P4_MISSING_ORIGIN)
     pt.status = -1;
     replace_simplex3(pt, F[idx][0], F[idx][1], F[idx][2], r);
     return;
@@ -583,6 +672,157 @@ __device__ int cv_epa(float tol, int iters, Polytope& pt, CGeom& g1, CGeom& g2, 
   }
   return idx;
 }
+#if CV_EPA_C
+// ---- EPA as MuJoCo C 3.17 (engine_collision_gjk.c: polytope2/3/4's adjacency, epa, horizon, horizonRec,
+// deleteFace). The faces' vertex orders are already C's; what differs from MuJoCo Warp's port is which faces stay
+// candidates (C: a map from which deleteFace swaps in the last entry, so ties go by map order) and which faces a new
+// vertex deletes (C: the connected region it sees from the closest face, threshold mjMINVAL; Warp: every face it sees,
+// 1e-10). At a flat contact many faces tie, and the face EPA ends on decides the multicontact's features.
+// Only the EPA search needs this scratch space. Keep it off the Polytope
+// carried through terrain multicontact and cached simplex replay.
+struct EpaWork {
+  short adj[EPA_NF][3];
+  short findex[EPA_NF];  // the face's slot in fmap; -1 not a candidate, -2 deleted
+  short fmap[EPA_NF];
+  int nmap;
+  short hzf[EPA_NHC];
+  signed char hze[EPA_NHC];
+  int nhz;
+};
+__device__ void epa_c_start(Polytope& pt, EpaWork& work) {
+  const short A6[6][3] = {{1, 3, 2}, {2, 4, 0}, {0, 5, 1}, {5, 0, 4}, {3, 1, 5}, {4, 2, 3}};  // polytope2, polytope3
+  const short A4[4][3] = {{1, 3, 2}, {2, 3, 0}, {0, 3, 1}, {2, 0, 1}};                    // polytope4
+  for (int f = 0; f < pt.nface; f++) {
+    for (int k = 0; k < 3; k++) work.adj[f][k] = pt.nface == 6 ? A6[f][k] : A4[f][k];
+    work.fmap[f] = (short)f;
+    work.findex[f] = (short)f;
+  }
+  work.nmap = pt.nface;
+  work.nhz = 0;
+}
+__device__ __forceinline__ void epa_c_delete(EpaWork& work, int f) {
+  const int i = work.findex[f];
+  if (i >= 0) {
+    work.fmap[i] = work.fmap[--work.nmap];
+    work.findex[work.fmap[i]] = (short)i;
+  }
+  work.findex[f] = -2;
+}
+__device__ __forceinline__ int epa_c_get_edge(const Polytope& pt, int f, int vertex) {
+  int v[3];
+  face_verts(pt.face[f], v);
+  return v[0] == vertex ? 0 : (v[1] == vertex ? 1 : 2);
+}
+__device__ __forceinline__ int epa_c_add_edge(EpaWork& work, int f, int e) {  // addEdge: 0 when full
+  const int i = work.nhz++;
+  if (i < EPA_NHC) { work.hzf[i] = (short)f; work.hze[i] = (signed char)e; return 1; }
+  return 0;
+}
+// horizon(face) with horizonRec unrolled onto a stack (same visiting order); 0 on success, -1 on overflow
+__device__ int epa_c_horizon(Polytope& pt, EpaWork& work, int face, f3 w) {
+  short sf[EPA_STK];
+  signed char se[EPA_STK], spos[EPA_STK], sret[EPA_STK], si[EPA_STK], sedge[EPA_STK];
+  int sv[EPA_STK][3];
+  int sp = 0;
+  epa_c_delete(work, face);
+  sf[0] = (short)face; se[0] = -1; spos[0] = 0; sret[0] = 0;
+  face_verts(pt.face[face], sv[0]);
+  sp = 1;
+  while (sp > 0) {
+    const int t = sp - 1;
+    const int n = se[t] < 0 ? 3 : 2;  // the root: its three edges; a visible face: the two after the one it came by
+    if (spos[t] == n) {
+      const int r = sret[t];
+      if (--sp == 0) return r;
+      const int p = sp - 1;
+      if (r < 0 || (!r && !epa_c_add_edge(work, work.adj[sf[p]][si[p]], sedge[p]))) sret[p] = -1;
+      spos[p]++;
+      continue;
+    }
+    const int i = se[t] < 0 ? spos[t] : (se[t] + 1 + spos[t]) % 3;
+    const int a = work.adj[sf[t]][i];
+    if (work.findex[a] <= -2) { spos[t]++; continue; }
+    const int ae = epa_c_get_edge(pt, a, sv[t][(i + 1) % 3]);
+    if (dt3(pt.face_pr[a], w) - pt.face_norm2[a] > CV_MINVAL) {  // visible: delete, then its other two edges
+      if (sp == EPA_STK) return -1;
+      si[t] = (signed char)i; sedge[t] = (signed char)ae;
+      epa_c_delete(work, a);
+      sf[sp] = (short)a; se[sp] = (signed char)ae; spos[sp] = 0; sret[sp] = 1;
+      face_verts(pt.face[a], sv[sp]);
+      sp++;
+    } else {
+      if (!epa_c_add_edge(work, a, ae)) sret[t] = -1;
+      spos[t]++;
+    }
+  }
+  return 0;
+}
+// MuJoCo C's epa(): the closest face (-1: none), pt.status 1 for mjEPA_NOCONTACT
+__device__ int cv_epa_c(float tol, int iters, Polytope& pt, CGeom& g1, CGeom& g2, bool disc) {
+  EpaWork work;
+  epa_c_start(pt, work);
+  float upper = CV_FLOAT_MAX, upper2 = CV_FLOAT_MAX;
+  int face = -1, pface = -1;
+  const float tolerance = disc ? CV_MIN_EPATOL : tol;
+  const int kmax = iters < 1000 ? iters : 1000;
+  for (int k = 0; k < kmax; k++) {
+    pface = face;
+    float lower2 = CV_FLOAT_MAX;
+    for (int i = 0; i < work.nmap; i++)
+      if (pt.face_norm2[work.fmap[i]] < lower2) { face = work.fmap[i]; lower2 = pt.face_norm2[face]; }
+    if (lower2 > upper2 || face < 0) { face = pface; break; }
+    if (lower2 <= 0.f) break;
+    const float lower = sqrtf(lower2);
+    const int wi = pt.nvert;
+    if (2 * wi + 1 >= EPA_NV) break;
+    int i1, i2;
+    epa_support(pt, wi, g1, g2, pt.face_pr[face] / lower, &i1, &i2);
+    g1.index = i1; g2.index = i2;
+    pt.nvert++;
+    const f3 w = pt.vert[2 * wi] - pt.vert[2 * wi + 1];
+    const float upper_k = dt3(pt.face_pr[face], w) / lower;
+    if (upper_k < upper) { upper = upper_k; upper2 = upper * upper; }
+    if (upper - lower < tolerance) {
+      if (k == 0 && upper < lower - 1e-10f) { face = -1; pt.status = 1; }
+      break;
+    }
+    if (disc) {
+      int i = 0;
+      const int nv = pt.nvert - 1;
+      for (; i < nv; i++)
+        if (pt.vidx[2 * i] == pt.vidx[2 * wi] && pt.vidx[2 * i + 1] == pt.vidx[2 * wi + 1]) break;
+      if (i != nv) break;
+    }
+    if (epa_c_horizon(pt, work, face, w) < 0) { face = -1; break; }
+    if (work.nhz < 3) { face = -1; break; }
+    const int nfaces = pt.nface, nedges = work.nhz;
+    if (nedges > EPA_NF - nfaces) break;  // (C: out of memory for faces: keeps the face)
+    bool bad = false;
+    for (int e = 0; e < nedges; e++) {
+      const int cur = nfaces + e, prev = e == 0 ? nfaces + nedges - 1 : cur - 1, next = nfaces + (e + 1) % nedges;
+      const int hf = work.hzf[e], he = work.hze[e];
+      int hv[3];
+      face_verts(pt.face[hf], hv);
+      const int v1 = hv[he], v2 = hv[(he + 1) % 3];
+      work.adj[hf][he] = (short)cur;
+      const float d2 = attach_face(pt, cur, wi, v2, v1);
+      pt.nface++;
+      work.adj[cur][0] = (short)prev; work.adj[cur][1] = (short)hf; work.adj[cur][2] = (short)next;
+      work.findex[cur] = -1;
+      if (d2 == 0.f) { bad = true; break; }
+      if (d2 >= lower2 && d2 <= upper2) {
+        const int m = work.nmap++;
+        work.fmap[m] = (short)cur;
+        work.findex[cur] = (short)m;
+      }
+    }
+    if (bad) { face = -1; break; }
+    work.nhz = 0;
+    if (!work.nmap || face < 0) break;
+  }
+  return face;
+}
+#endif
 // the witness points of face idx (MuJoCo Warp's _epa_witness without the height field case); returns the distance
 __device__ float epa_witness(const Polytope& pt, int idx, f3* x1, f3* x2) {
   int fv[3];

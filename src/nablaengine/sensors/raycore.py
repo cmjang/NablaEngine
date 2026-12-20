@@ -20,7 +20,7 @@ import os
 import subprocess
 from pathlib import Path
 
-from nablaengine.terrain_native import sensor_rays
+from nablaengine.terrain_native import CELL_ITERATOR, sensor_rays
 
 ID_BOX, ID_HFIELD, ID_FLOOR, ID_OBJECT, ID_ROBOT = 0 << 24, 1 << 24, 2 << 24, 3 << 24, 4 << 24
 
@@ -292,7 +292,7 @@ __device__ __forceinline__ void take(float d, int id, const float* n, float* bes
   if (d >= 0.f && (*best < 0.f || d < *best)) { *best = d; *bid = id; for (int k = 0; k < 3; k++) bn[k] = n[k]; }
 }
 
-""" + sensor_rays() + r"""
+""" + sensor_rays() + CELL_ITERATOR + r"""
 // the terrain along the ray (2-D DDA over the broad-phase grid; up to maxd)
 template<bool Shapes>
 __device__ void cast_terrain(const Scene& S, const float* p, const float* v, float maxd, float* best, int* bid,
@@ -325,11 +325,17 @@ __device__ void cast_terrain(const Scene& S, const float* p, const float* v, flo
   for (int it = 0; it < nx + ny + 2; it++) {
     const float texit0 = fminf(fminf(tnx, tny), t1);
     // the cell's elements unless the ray stays above their top over the cell
-    const bool above = fminf(p[2] + tin * v[2], p[2] + texit0 * v[2]) > S.cellz[r * nx + c];
+    int top = r * nx + c;
+    if (S.cstart[0] < 0) {
+      int x = c - S.cstart[3], y = r - S.cstart[4];
+      top = (unsigned)x < (unsigned)S.cstart[5] && (unsigned)y < (unsigned)S.cstart[6]
+            ? 1 + y * S.cstart[5] + x : 0;
+    }
+    const bool above = fminf(p[2] + tin * v[2], p[2] + texit0 * v[2]) > S.cellz[top];
     RSTAT(0, 1);
     if (!above)
-    for (int k = S.cstart[r * nx + c]; k < S.cstart[r * nx + c + 1]; k++) {
-      const int e = S.citems[k];
+    for (TerrainCell cell(S.cstart, S.citems, nx, r, c); cell.more();) {
+      const int e = cell.next();
       float all[6], nn[3], d;
       if (e < nbox) { RSTAT(1, 1); const float* b = S.box + 15 * e; d = tr_box(b, b + 3, b + 12, p, v, all, nn); take(d, ID_BOX + e, nn, best, bid, bn); }
       else if (Shapes && S.cap && e >= nbox + int(S.grid[6])) {

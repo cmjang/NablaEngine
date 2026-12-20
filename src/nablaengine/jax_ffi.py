@@ -982,7 +982,8 @@ def _warn_rows(m, mc_in, mr_in, mc, nefc):
 
 def library_sources(m, foot_pairs, forward_unit=False, target=None, terrain=None, com_body=None, params=None,
                     max_contacts=None, max_rows=None, motor=None, contact_forces=False, bam=None, surrogate=False,
-                    contact_grad=False, noslip_pairs=None, capacity_diag=False, sleeping=False, sleep_tol=1e-6, islands=False):
+                    contact_grad=False, noslip_pairs=None, capacity_diag=False, sleeping=False, sleep_tol=1e-6, islands=False,
+                    compact_grid=False):
     """({file name: CUDA source} of the library's translation units, the packed constants, the per-unit -D options).
     forward_unit: the forward and kinematics kernels in a unit of their own, FWD_UNIT.cu (the text of FWD_VARIANT's unit,
     built with other architecture flags: cuda.arch_flags('forward')), every adjoint variant's unit without them. target:
@@ -1191,9 +1192,9 @@ def library_sources(m, foot_pairs, forward_unit=False, target=None, terrain=None
                     f'float maxd, float* dist, float* nrm) {{\n'
                     f'  if (n > 0) k_terrain_rays<<<(n + 127) / 128, 128, 0, st>>>(n, pnt, vec, maxd, dist, nrm);\n'
                     f'  return (int)cudaGetLastError();\n}}\n')
-        if ter is not None and (terrain.z_cull or terrain.terrain_bank):
+        if ter is not None and (terrain.z_cull or terrain.terrain_bank or compact_grid):
             from nablaengine.terrain_native import scene_unit
-            src = scene_unit(src, terrain)
+            src = scene_unit(src, terrain, compact_grid=compact_grid)
         units[f"{pfx}.cu"] = src
         defines[f"{pfx}.cu"] = [f"-DDK_ADJ_CLAMP_KV={v[0]}", f"-DDK_ADJ_NORMAL={v[1]}"]
         if os.environ.get("DK_ADJ_STAGE") and (E.forest or adj_stage(E, m) != adj_stage_default(E)):
@@ -1370,7 +1371,8 @@ def _noslip_pairs(m, foot_pairs, spec):
 
 def build_plan(m, foot_pairs, arch, terrain=None, com_body=None, params=None, max_contacts=None, max_rows=None,
                motor=None, contact_forces=False, bam=None, surrogate=False, contact_grad=False, noslip_pairs=None,
-               capacity_diag=False, sleeping=False, sleep_tol=1e-6, islands=False):
+               capacity_diag=False, sleeping=False, sleep_tol=1e-6, islands=False,
+               compact_grid=False):
     """How init() builds the library for build target arch: dict(units, consts, defines (library_sources), unit_arch
     ({unit: architecture flags} where they are not -arch=<arch>: every unit on sm_120 by default, the forward unit only
     with $DK_SM120_FRONTEND=split; cuda.arch_flags), arch_flags (forward, adjoint), split (the forward / kinematics
@@ -1396,6 +1398,8 @@ def build_plan(m, foot_pairs, arch, terrain=None, com_body=None, params=None, ma
         cap["capacity_diag"] = True
     if sleeping or islands:
         cap.update(sleeping=sleeping, sleep_tol=sleep_tol, islands=islands)
+    if compact_grid:
+        cap["compact_grid"] = True
     units, consts, defines = library_sources(m, foot_pairs, forward_unit=split, target=arch, terrain=terrain,
                                               com_body=com_body, **({"params": params} if params else {}), **cap)
     fu = FWD_UNIT if split else _tag(FWD_VARIANT)

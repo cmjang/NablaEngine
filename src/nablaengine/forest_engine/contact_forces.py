@@ -16,7 +16,7 @@ _FORCES = _g1._FORCES
 
 _KSUB_LOOP = """    if (lane == 0) s.oforce = k == nsub - 1 ? s.con_fo : nullptr;  // the contact forces of the last substep
     __syncwarp();
-    substep(s, ctrl + (size_t)w * NU, iterations, lane, &nit,
+    substep(s, ctrl + (scheduled ? (size_t)w * nsub + k : (size_t)w) * NU, iterations, lane, &nit,
             tape ? tape + ((size_t)w * nsub + k) * REC_WORDS : nullptr);
   }
 """
@@ -25,7 +25,7 @@ _KSUB_LOOP_NEW = """    if (lane == 0) {  // (contact_forces: the table carries 
       s.ocf = ocon && cf_on(k, nsub) ? cf_tab(ocon, w, k, nsub) : nullptr;
     }
     __syncwarp();
-    substep(s, ctrl + (size_t)w * NU, iterations, lane, &nit,
+    substep(s, ctrl + (scheduled ? (size_t)w * nsub + k : (size_t)w) * NU, iterations, lane, &nit,
             tape ? tape + ((size_t)w * nsub + k) * REC_WORDS : nullptr);
     __syncwarp();
     if (s.ocf) {

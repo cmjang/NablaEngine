@@ -30,6 +30,9 @@ __global__ void k_substep(int nw, const float* qpos, const float* qvel, const fl
   // faster at 1787 / 4096 worlds, k_adjoint 3.0% / 3.1% (the mask alone)
   int lane = threadIdx.x & 31, w = blockIdx.x;
   if (w >= nw) return;
+  // Torch encodes (B,S,NU) with negative nsub. Tape and contacts always use S.
+  const bool scheduled = nsub < 0;
+  if (scheduled) nsub = -nsub;
   for (int i = lane; i < NQ; i += 32) s.qpos[i] = qpos[(size_t)w * NQ + i];
   for (int i = lane; i < NV; i += 32) { s.qvel[i] = qvel[(size_t)w * NV + i]; s.qacc[i] = warm[(size_t)w * NV + i]; }
   if (lane < 3) s.com[lane] = com[(size_t)w * COM_WORDS + lane];
@@ -43,7 +46,7 @@ __global__ void k_substep(int nw, const float* qpos, const float* qvel, const fl
   for (int k = 0; k < nsub; k++) {
     if (lane == 0) s.oforce = k == nsub - 1 ? s.con_fo : nullptr;  // the contact forces of the last substep
     __syncwarp();
-    substep(s, ctrl + (size_t)w * NU, iterations, lane, &nit,
+    substep(s, ctrl + (scheduled ? (size_t)w * nsub + k : (size_t)w) * NU, iterations, lane, &nit,
             tape ? tape + ((size_t)w * nsub + k) * REC_WORDS : nullptr);
   }
   for (int i = lane; i < NQ; i += 32) oqpos[(size_t)w * NQ + i] = s.qpos[i];
@@ -351,6 +354,10 @@ __global__ void SPLIT_PRE_BOUNDS k_pre_a(int nw, const float* qpos, const float*
   SimP& s = *reinterpret_cast<SimP*>(dk_smem);
   const int lane = threadIdx.x & 31, w = blockIdx.x;
   if (w >= nw) return;
+  if (nsub < 0) {
+    nsub = -nsub;
+    ctrl += ((size_t)w * (nsub - 1) + k) * NU;  // substep_pre adds w * NU
+  }
   Hand& g = work[w];
   for (int i = lane; i < NQ; i += 32) s.qpos[i] = qpos[(size_t)w * NQ + i];
   for (int i = lane; i < NV; i += 32) s.qvel[i] = qvel[(size_t)w * NV + i];
@@ -423,6 +430,10 @@ __global__ void SPLIT_PRE_BOUNDS k_pre(int nw, const float* qpos, const float* q
   extern __shared__ __align__(16) unsigned char dk_smem[];
   const int lane = threadIdx.x & 31, w = blockIdx.x;  // (& 31: see k_substep)
   if (w >= nw) return;
+  if (nsub < 0) {
+    nsub = -nsub;
+    ctrl += ((size_t)w * (nsub - 1) + k) * NU;  // substep_pre adds w * NU
+  }
   pre_world(*reinterpret_cast<SimP*>(dk_smem), work[w], w, lane, qpos, qvel, ctrl, fric, com, k, nsub, ocon, tape);
   if (threadIdx.x >= 32) return;
 #if DK_SPLIT_ORDER
@@ -474,6 +485,9 @@ static inline cudaError_t dk_forward_split(cudaStream_t st, int nw, const float*
                                            int iterations, int nsub, float* oqpos, float* oqvel, float* owarm,
                                            int* info, float* ocon, float* tape, void* work,
                                            size_t smem_pre = sizeof(SimP), size_t smem_post = sizeof(SimN)) {
+  // Only the pre kernels read ctrl. Post, ordering and work sizes see the positive count.
+  const int ctrl_nsub = nsub;
+  if (nsub < 0) nsub = -nsub;
   Hand* hand = reinterpret_cast<Hand*>(work);
 #if DK_SPLIT_ORDER
   if (nsub > SPLIT_MAXSUB) return cudaErrorInvalidValue;
@@ -489,7 +503,7 @@ static inline cudaError_t dk_forward_split(cudaStream_t st, int nw, const float*
 #if CV_DEFER
     if (dk_split_only != 2) {
       cudaMemsetAsync(cvn, 0, sizeof(int), st);
-      k_pre_a<<<nw, 32, smem_pre, st>>>(nw, k ? oqpos : qpos, k ? oqvel : qvel, ctrl, fric, com, k, nsub, hand, cvq,
+      k_pre_a<<<nw, 32, smem_pre, st>>>(nw, k ? oqpos : qpos, k ? oqvel : qvel, ctrl, fric, com, k, ctrl_nsub, hand, cvq,
                                         cvn, tape);
 #ifndef CV_NO_CCD  // (timing experiments)
       k_ccd<<<(cvcap + 63) / 64, 64, 0, st>>>(cvq, cvn, cvcap, hand, fric);
@@ -497,7 +511,7 @@ static inline cudaError_t dk_forward_split(cudaStream_t st, int nw, const float*
     }
 #endif
     if (dk_split_only != 2)
-      k_pre<<<nw, PRE_THREADS, smem_pre, st>>>(nw, k ? oqpos : qpos, k ? oqvel : qvel, ctrl, fric, com, k, nsub, hand, ocon,
+      k_pre<<<nw, PRE_THREADS, smem_pre, st>>>(nw, k ? oqpos : qpos, k ? oqvel : qvel, ctrl, fric, com, k, ctrl_nsub, hand, ocon,
                                       tape);
     if (dk_split_only != 1)
       k_post<<<nw, 32, smem_post, st>>>(nw, k ? oqpos : qpos, k ? oqvel : qvel, k ? owarm : warm, iterations, k, nsub,

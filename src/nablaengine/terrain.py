@@ -8,7 +8,7 @@ from nablaengine.g1_engine.mesh_tables import MESH_LAYOUT, mesh_tables
 from nablaengine.mesh_decomposition import decompose_mesh, mesh_arrays
 
 # Shared by both CUDA uploaders and the generated TerrainPtrs declaration.
-TERRAIN_ABI = 5  # adds local mesh bounds after the ABI 4 grid prefix
+TERRAIN_ABI = 6  # TerrainPtrs now includes c_mextrema (27 support seeds per mesh)
 MESH_CAPACITY = 64  # per polygon / vertex fan, not the size of a hull
 DEVICE_ORDER = ("boxes", "hf_head", "hf_int", "hf_data", "grid", "cell_start", "cell_items", "elem_cell",
                 "capsules", "cylinders", "material", "spheres", "ellipsoids", "meshes",
@@ -223,7 +223,8 @@ class TerrainConfig:
     sand_other: tuple = (1.0, 0.0, 0.0, 0.0)
 
     terrain_bank: bool = False
-    z_cull: bool = False
+    # None lets Torch select vertical culling for new native full-body forest builds.
+    z_cull: bool | None = None
 
     def __post_init__(self):
         if self.terrain_bank and self.terrain_sand:
@@ -605,9 +606,13 @@ class Terrain:
         z = np.asarray(out, np.float64).reshape(-1, 2)
         return (z + (1 + np.abs(z)) * [-1e-5, 1e-5]).astype(np.float32)
 
-    def pack(self, cell=1.0):
+    def pack(self, cell=1.0, *, compact=False):
         """Float32 poses, integer tables and XY grid in counts order.
         Preserve the six- or nine-word grid for scenes using the original types.
+        compact=True allows a shared list for covering boxes. Negative
+        cell_start[0] denotes [-count, max_col, max_row, x, y, w, h, *offsets].
+        The first count cell_items are global. Remaining offsets index the
+        cropped rectangle in the original grid coordinates (TerrainCell).
         """
         if not np.isfinite(cell) or cell <= 0:
             raise ValueError("Terrain.pack: cell must be finite and positive")
@@ -628,18 +633,36 @@ class Terrain:
         else:
             x0 = y0 = 0.0
             nx = ny = 1
-        lists = [[] for _ in range(nx * ny)]
-        first = np.zeros((len(aabb), 2), np.int32)
-        for e, (a0, b0, a1, b1) in enumerate(aabb):
-            c0, c1 = int((a0 - x0) / cell), min(nx - 1, int((a1 - x0) / cell))
-            r0, r1 = int((b0 - y0) / cell), min(ny - 1, int((b1 - y0) / cell))
-            first[e] = (c0, r0)
-            for r in range(r0, r1 + 1):
-                for c in range(c0, c1 + 1):
-                    lists[r * nx + c].append(e)
-        start = np.zeros(nx * ny + 1, np.int32)
-        start[1:] = np.cumsum([len(x) for x in lists])
-        items = np.asarray([e for x in lists for e in x] or [0], np.int32)
+        # Keep the original grid origin, cell rounding and all element ids.
+        # A slab spanning the occupied grid need only be listed once. Keep
+        # the extra padding row/column empty, even for boundary queries.
+        lo = ((aabb[:, :2] - [x0, y0]) / cell).astype(np.int32)
+        hi = np.minimum(((aabb[:, 2:] - [x0, y0]) / cell).astype(np.int32), [nx - 1, ny - 1])
+        large = np.zeros(len(aabb), bool)
+        x, y, w, h = 0, 0, nx, ny
+        if compact and nbox and nx * ny >= 4096:
+            last = hi.max(axis=0)
+            large[:nbox] = (lo[:nbox] == 0).all(1) & (hi[:nbox] == last).all(1)
+        ng = int(large.sum())
+        if ng:
+            if ng < len(aabb):
+                x, y = map(int, lo[~large].min(axis=0))
+                w, h = map(int, hi[~large].max(axis=0) - [x, y] + 1)
+            else:
+                w = h = 0
+        lists = [[] for _ in range(w * h)]
+        for e in np.flatnonzero(~large).tolist():
+            c0, r0 = lo[e]
+            c1, r1 = hi[e]
+            for r in range(r0 - y, r1 - y + 1):
+                for c in range(c0 - x, c1 - x + 1):
+                    lists[r * w + c].append(e)
+        start = np.empty(w * h + 1, np.int32)
+        start[0] = ng
+        start[1:] = ng + np.cumsum([len(row) for row in lists])
+        items = np.asarray((np.flatnonzero(large).tolist() + [e for row in lists for e in row]) or [0], np.int32)
+        if ng:
+            start = np.concatenate((np.array([-ng, *last, x, y, w, h], np.int32), start))
         tables = {key: np.asarray(self.mesh_data.get(key, ()), np.int32 if kind == "i" else np.float32)
                   for key, kind, _ in MESH_LAYOUT}
         return dict(**tables,
@@ -655,7 +678,7 @@ class Terrain:
                     grid=np.asarray([x0, y0, 1.0 / cell, nx, ny, nbox] +
                                     (list(self.counts[1:]) if any(self.counts[4:]) else list(self.counts[1:4])
                                      if len(self.capsules) or len(self.cylinders) else []), np.float32),
-                    cell_start=start, cell_items=items, elem_cell=first.reshape(-1, 2),
+                    cell_start=start, cell_items=items, elem_cell=lo,
                     material=self.material_array(), sand=self.sand_array())
 
 
@@ -707,24 +730,32 @@ def robot_terrain_geoms(m, foot_pairs, which):
     return out
 
 
-def device_pack(terrain, cell=1.0, *, z_cull=False):
+def device_pack(terrain, cell=1.0, *, z_cull=False, compact=False):
     """Device ABI: grid header, mesh template count and bounds, and rows with cached wxyz quaternions.
 
     The public pack/serialization format remains compatible with legacy terrain.
     """
-    packed = terrain.pack(cell)
+    packed = terrain.pack(cell, compact=compact)
     # Mesh IDs address c_gmesh, including templates without a static instance.
     # Bound around the compiled local origin, even for asymmetric hulls.
     # Use the same support set as CCD (including MuJoCo's reduced hulls).
     # geom_size alone loses the offset of an asymmetric local AABB.
     vertices = [terrain._vertices(i) for i in range(len(packed["c_mvadr"]))]
+    # A saved point cloud may predate the support table. Reconstruct it in
+    # hull graph order, including for template-only kinematic mesh slots.
+    seeds = packed["c_mextrema"]
+    if vertices and not seeds.size:
+        dirs = np.indices((3, 3, 3)).reshape(3, -1) - 1
+        seeds = packed["c_mextrema"] = np.concatenate([(v @ dirs).argmax(0) for v in vertices]).astype(np.int32)
+    if seeds.size != 27 * len(vertices) or any(
+            np.any((row < 0) | (row >= len(v))) for row, v in zip(seeds.reshape(-1, 27), vertices, strict=True)):
+        raise ValueError("Invalid terrain mesh support seeds")
     radii = np.asarray([np.linalg.norm(v, axis=1).max() for v in vertices])
     bounds = np.asarray([np.concatenate((v.min(0), v.max(0))) for v in vertices])
     ids = packed["c_gmesh"]
     if len(ids) > 2**24 or np.any(ids < 0) or np.any(ids >= len(radii)):
         raise ValueError("Invalid terrain mesh template indices")
-    # Append six words per template after the ABI 4 radii so older artifacts
-    # can still read the same prefix. Both static instances and slots index ids.
+    # Static instances and slots index the same radii and six-word local bounds.
     packed["grid"] = np.r_[packed["grid"][:6], terrain.counts[1:], len(ids),
                            radii[ids], bounds[ids].ravel()].astype(np.float32)
     for name in ("capsules", "cylinders", "spheres", "ellipsoids", "meshes"):

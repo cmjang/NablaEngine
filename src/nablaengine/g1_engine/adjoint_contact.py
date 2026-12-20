@@ -54,7 +54,7 @@ static_assert(!HAS_BOX && NFLOSS == 0, "the contact adjoint is for the mjlab mod
 #define ADJ_BR_FREE1 1      // capsule-capsule: segment parameter x1 free (inside, not clamped)
 #define ADJ_BR_FREE2 2      // capsule-capsule x2 / sphere-capsule t free
 #define ADJ_BR_PARALLEL 4   // capsule-capsule parallel branch (|det| < 1e-15), the tape's slot = the candidate
-#define ADJ_BR_FALLBACK 8   // plane-capsule: the projected axis is shorter than 0.5, the frame uses make_frame's basis
+#define ADJ_BR_FALLBACK 8   // plane-capsule: the projected axis is shorter than 1e-6, the frame uses make_frame's basis
 #define ADJ_BR_FRAME_Z 16   // the frame's basis vector is e_z (|n_y| >= 0.5), else e_y
 """
 
@@ -300,7 +300,7 @@ __device__ __noinline__ int adj_contact_geom(int t1, int t2, int slot, const flo
     float axis[3];
     zaxis_rn(q2, axis);
     const float bn = plane_capsule_frame(n, axis, fr), *b = fr + 3;
-    if (bn < 0.5f) {
+    if (bn < 1e-6f) {  // the forward's test (plane_capsule_frame)
       br |= ADJ_BR_FALLBACK;
       if (!(-0.5f < n[1] && n[1] < 0.5f)) br |= ADJ_BR_FRAME_Z;
     }

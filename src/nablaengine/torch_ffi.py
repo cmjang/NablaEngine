@@ -50,6 +50,67 @@ TORCH_UNIT = r"""
 // the diagnostic counters of jax_ffi's FFI unit (k_diag_fwd / k_diag_bwd, the same counts) into a caller's
 // (NDIAG,) uint64 array: one launch per forward / backward instead of one elementwise kernel per count
 @DEFINES@
+// One lane per output link. Broadcast active contacts in table order. Never
+// use atomics across warps (or worlds) to add forces on the same link.
+template<bool Peak>
+__global__ void reduce_links(int batch, const float* raw, const long long* slots, int npair, int ns, int nl,
+                             int mc, int cw, int width, float* force, float* pos, float* normal) {
+  const int lane = threadIdx.x & 31, link = 32 * blockIdx.y + lane;
+  const int row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+  const int b = Peak ? row : row / ns;
+  if (b >= batch) return;
+  const float* winner = nullptr;
+  float best = -1.f;
+  for (int s = Peak ? 0 : row % ns; s < (Peak ? ns : row % ns + 1); ++s) {
+    const float* table = raw + (size_t)b * width + (size_t)s * mc * cw;
+    float x = 0.f, y = 0.f, z = 0.f;
+    for (int base = 0; base < mc; base += 32) {
+      const int c = base + lane;
+      const float* t = table + c * cw;
+      const int p = c < mc ? (int)t[0] : -1;
+      const long long slot = (unsigned)p < (unsigned)npair ? slots[p] : -1;
+      const bool valid = slot >= 0 && slot < nl;
+      float fx = valid ? t[8] : 0.f, fy = valid ? t[9] : 0.f, fz = valid ? t[10] : 0.f;
+      unsigned mask = __ballot_sync(0xffffffffu, valid);
+      while (mask) {
+        int k = __ffs(mask) - 1;
+        mask &= mask - 1;
+        const int dst = __shfl_sync(0xffffffffu, (int)slot, k);
+        const float a = __shfl_sync(0xffffffffu, fx, k);
+        const float d = __shfl_sync(0xffffffffu, fy, k);
+        const float e = __shfl_sync(0xffffffffu, fz, k);
+        if (link == dst) {
+          x += a; y += d; z += e;
+          if (Peak) {
+            const float mag = a*a + d*d + e*e;
+            if (mag > best) { best = mag; winner = table + (base + k) * cw; }
+          }
+        }
+      }
+    }
+    if (link < nl) {
+      const size_t off = ((size_t)b * ns * nl + s * nl + link) * 3;
+      force[off] = x; force[off+1] = y; force[off+2] = z;
+    }
+  }
+  if (Peak && link < nl) {
+    const size_t off = ((size_t)b * nl + link) * 3;
+    for (int j = 0; j < 3; ++j) {
+      pos[off+j] = winner ? winner[2+j] : 0.f;
+      normal[off+j] = winner ? winner[5+j] : 0.f;
+    }
+  }
+}
+extern "C" int dk_torch_reduce_contacts(cudaStream_t st, int batch, const float* raw, const long long* slots,
+                                        int npair, int ns, int nl, int mc, int cw, int width,
+                                        float* force, float* pos, float* normal) {
+  dim3 grid(((pos ? batch : batch * ns) + 3) / 4, (nl + 31) / 32);
+  if (pos)
+    reduce_links<true><<<grid,128,0,st>>>(batch,raw,slots,npair,ns,nl,mc,cw,width,force,pos,normal);
+  else
+    reduce_links<false><<<grid,128,0,st>>>(batch,raw,slots,npair,ns,nl,mc,cw,width,force,pos,normal);
+  return (int)cudaGetLastError();
+}
 namespace {
 __device__ __forceinline__ void diag_add(unsigned long long* d, int k, unsigned v) {
   __syncwarp();
@@ -84,12 +145,12 @@ __global__ void k_tdiag_fwd(unsigned long long* d, int nw, int nsub, int iterati
   }
 }
 __global__ void k_tdiag_bwd(unsigned long long* d, int nw, const float* gq, const float* gv, const float* gu,
-                            const float* cq, const float* cv, int* info) {
+                            const float* cq, const float* cv, int* info, int gw) {
   unsigned rows = 0, rq = 0, rv = 0, ru = 0, rc = 0, rm = 0;
   for (int w = blockIdx.x * blockDim.x + threadIdx.x; w < nw; w += gridDim.x * blockDim.x) {
     unsigned b = (all_finite(gq + (size_t)w * NQ, NQ) ? 0u : (unsigned)NONFINITE_QPOS)
                  | (all_finite(gv + (size_t)w * NV, NV) ? 0u : (unsigned)NONFINITE_QVEL)
-                 | (all_finite(gu + (size_t)w * NU, NU) ? 0u : (unsigned)NONFINITE_CTRL)
+                 | (all_finite(gu + (size_t)w * gw, gw) ? 0u : (unsigned)NONFINITE_CTRL)
                  | (all_finite(cq + (size_t)w * NQ, NQ) && all_finite(cv + (size_t)w * NV, NV) ? 0u
                                                                                                 : (unsigned)NONFINITE_COT);
     int f = info[w];
@@ -111,9 +172,9 @@ extern "C" int dk_torch_diag_fwd(cudaStream_t st, unsigned long long* d, int nw,
   k_tdiag_fwd<<<diag_grid(nw), 256, 0, st>>>(d, nw, nsub, iterations, info, tape);
   return (int)cudaGetLastError();
 }
-extern "C" int dk_torch_diag_bwd(cudaStream_t st, unsigned long long* d, int nw, const float* gq, const float* gv,
-                                 const float* gu, const float* cq, const float* cv, int* info) {
-  k_tdiag_bwd<<<diag_grid(nw), 256, 0, st>>>(d, nw, gq, gv, gu, cq, cv, info);
+extern "C" int dk_torch_diag_bwd_width(cudaStream_t st, unsigned long long* d, int nw, const float* gq, const float* gv,
+                                 const float* gu, const float* cq, const float* cv, int* info, int gw) {
+  k_tdiag_bwd<<<diag_grid(nw), 256, 0, st>>>(d, nw, gq, gv, gu, cq, cv, info, gw);
   return (int)cudaGetLastError();
 }
 """
@@ -168,6 +229,7 @@ def build(arch, model_dir=None, model=None, foot_pairs=None, set_current=True, t
     torch and no JAX; cached (the same sources reuse the library). set_current: make it the architecture's artifact
     that init() loads by default (torch_<arch>_current.json); False for another model's, loaded by its path. terrain:
     a nablaengine.terrain.TerrainConfig for a terrain build (never made current; set_terrain() uploads the terrain).
+    New native full-body forest builds default to z_cull=True. Set z_cull=False to opt out.
     com_body: the body that takes the per-world COM offset (as jax_ffi.init). params: per-world physics parameters
     (as jax_ffi.init; never made current). max_contacts, max_rows: the capacities per world (as jax_ffi.init; a build
     with them is never made current). actuator: an actuator model (nablaengine.actuators, as jax_ffi.init; never made
@@ -209,12 +271,17 @@ def build(arch, model_dir=None, model=None, foot_pairs=None, set_current=True, t
     nsp = jax_ffi._noslip_pairs(m, fp, noslip_pairs)
     if nsp is not None:
         set_current = False
+    if terrain is not None and terrain.z_cull is None:
+        from dataclasses import replace
+        body = isinstance(terrain.geoms, str) and terrain.geoms == "body"
+        terrain = replace(terrain, z_cull=bool(E.forest and terrain.mode == "native" and body))
     plan = jax_ffi.build_plan(m, fp, arch, terrain, com, params, mc_in, mr_in, motor, contact_forces,
                               **({"bam": bam} if bam is not None else {}),
                               **({"surrogate": True} if contact_surrogate else {}),
                               **({"contact_grad": True} if contact_grad else {}),
                               **({"noslip_pairs": nsp} if nsp is not None else {}),
-                              capacity_diag=capacity_diag, sleeping=sleeping, sleep_tol=sleep_tol, islands=islands)
+                              capacity_diag=capacity_diag, sleeping=sleeping, sleep_tol=sleep_tol, islands=islands,
+                              compact_grid=terrain is not None)
     if terrain is not None:
         from nablaengine import terrain as _terrain
         set_current = False
@@ -229,10 +296,13 @@ def build(arch, model_dir=None, model=None, foot_pairs=None, set_current=True, t
         _capd = _load("nablaengine.forest_engine", FOREST, "capacity_diag")
         units["dk_torch.cu"] = _capd.torch_unit(units["dk_torch.cu"])
     nov = terrain.velocity_words() + terrain.material_words() if terrain is not None else 0
-    if params or nov:
-        gw = m.nu + (params.width(m.nv) + 1 if params else 0) + nov
-        units["dk_torch.cu"] = units["dk_torch.cu"].replace("all_finite(gu + (size_t)w * NU, NU)",
-                                                            f"all_finite(gu + (size_t)w * {gw}, {gw})")
+    # The sign of nsub selects a per-substep ctrl without changing the launch ABI.
+    # DK_CTRL_GW is the shared control gradient row width, including shared parameter gradients.
+    schedule = E.forest and bam is None
+    gw = m.nu + (params.width(m.nv) + 1 if params else 0) + nov
+    for name in units:
+        if schedule and name != "dk_torch.cu":
+            defines[name] = [*defines.get(name, []), f"-DDK_CTRL_GW={gw}"]
     if unit_arch:
         adj = unit_arch.get(f"{_tag(VARIANTS[0])}.cu")
         if adj:
@@ -246,10 +316,11 @@ def build(arch, model_dir=None, model=None, foot_pairs=None, set_current=True, t
         kin_error = f"the model does not meet the kinematics outputs' assumptions ({e!r})"
     stem = path.with_suffix("")
     np.save(stem.with_suffix(".npy"), consts)
-    meta = dict(artifact_version=ARTIFACT_VERSION, engine=E.name, adj_stage=jax_ffi.adj_stage(E, m),
+    meta = dict(artifact_version=ARTIFACT_VERSION, ctrl_schedule=schedule, engine=E.name, adj_stage=jax_ffi.adj_stage(E, m),
                 com_layout=jax_ffi.com_layout(m, terrain, params), com_body=com, library=path.name, consts=stem.with_suffix(".npy").name, key=key,
                 arch=arch, version=nablaengine.__version__, sources_sha256=sources_sha256(),
                 terrain=terrain.key() if terrain is not None else None, terrain_abi=TERRAIN_ABI,
+                compact_grid=terrain is not None,
                 terrain_geoms=tgeoms if terrain is not None else None,
                 com_words=(((g1_step.com_words(m) if E.forest else 3) + (terrain.com_words() - 3 if terrain is not None else 0))
                            + params.width(m.nv)),
@@ -296,12 +367,23 @@ def _stale(js, arch):
     if js is None or not js.exists():
         return "no artifact"
     meta = json.loads(js.read_text())
+    # Reject incompatible artifacts even when selected via DK_TORCH_ARTIFACT
+    # or the cache pointer. Rebuilding a default model could change the robot.
     if meta.get("artifact_version") != ARTIFACT_VERSION:
-        return f"artifact version {meta.get('artifact_version')}, this module reads {ARTIFACT_VERSION}"
-    # The v5 uploader supplies the entire v4 prefix. Older runtimes must
-    # reject v5 kernels because they would omit the mesh bounds suffix.
-    if meta.get("terrain") and meta.get("terrain_abi") not in (4, TERRAIN_ABI):
-        return "terrain device ABI changed: rebuild the terrain artifact"
+        raise _err(f"artifact {js}: expected artifact_version={ARTIFACT_VERSION}. Rebuild the artifact.", RuntimeError)
+    if meta.get("terrain_abi") != TERRAIN_ABI:
+        raise _err(f"artifact {js}: terrain_abi={meta.get('terrain_abi')}, expected {TERRAIN_ABI}. "
+                   "Rebuild the artifact.", RuntimeError)
+    required_fields = {"engine", "terrain", "actuator", "act_words", "act_layout", "bam", "contact_surrogate",
+                       "contact_grad", "noslip_pairs", "contact_forces", "sleeping", "islands", "sleep_tol",
+                       "capacity_diag", "info_words"}
+    missing = required_fields.difference(meta)
+    if missing:
+        raise _err(f"artifact {js}: missing {', '.join(sorted(missing))}. Rebuild the artifact.", RuntimeError)
+    schedule = meta["engine"] == "forest" and meta["bam"] is None
+    for field, required in (("ctrl_schedule", schedule), ("compact_grid", meta["terrain"] is not None)):
+        if meta.get(field) is not required:
+            raise _err(f"artifact {js}: expected {field}={required}. Rebuild the artifact.", RuntimeError)
     if meta["arch"] != arch:
         return f"built for {meta['arch']}, the GPU is {arch}"
     if not (js.parent / meta["library"]).exists() or not (js.parent / meta["consts"]).exists():
@@ -407,19 +489,10 @@ def _load(torch, dev, artifact, model_dir, model, foot_pairs, terrain=None, com_
         raise _err(f"{meta['consts']} does not match its artifact {js}", RuntimeError)
     lib = ctypes.cdll.LoadLibrary(str(js.parent / meta["library"]))
     info = dict(meta, path=str(js.parent / meta["library"]), artifact=str(js))
-    info.setdefault("actuator", None)
-    info.setdefault("act_words", 0)
-    info.setdefault("act_layout", None)
-    info.setdefault("bam", None)
-    info.setdefault("contact_surrogate", False)
-    info.setdefault("noslip_pairs", None)
-    info.setdefault("contact_forces", None)
-    info.setdefault("sleeping", False)
-    info.setdefault("islands", False)
-    info.setdefault("sleep_tol", 1e-6)
-    info.setdefault("capacity_diag", False)
-    info.setdefault("info_words", 4)
-    fns = _bind(lib, info)
+    try:
+        fns = _bind(lib, info)
+    except AttributeError as e:
+        raise _err(f"artifact {js}: missing native symbol ({e}). Rebuild the artifact.", RuntimeError) from e
     m, params = _BUILT.get(str(js), (None, None))
     _STATE.update(lib=lib, info=info, fns=fns, consts=consts, off_flags=int(meta["off_flags"]), m=m, params=params)
     import atexit
@@ -434,9 +507,10 @@ class _Bank(ctypes.Structure):
     _fields_ = [("rows", ctypes.c_void_p), ("ids", ctypes.c_void_p), ("count", ctypes.c_int)]
 
 
-def set_terrain(terrain, device=None, cell=1.0, *, world_terrain_id=None):
+def set_terrain(terrain, device=None, cell=1.0, *, world_terrain_id=None, compact=True):
     """Upload one Terrain or, with terrain_bank=True, a sequence and contiguous CUDA int32 (B,) IDs.
 
+    compact=False forces dense CSR for a reference measurement.
     The selector is borrowed. Update it in place between independent rollouts only.
     Keep the upload and IDs unchanged until the last corresponding backward finishes.
     """
@@ -462,7 +536,7 @@ def set_terrain(terrain, device=None, cell=1.0, *, world_terrain_id=None):
     uploads, rows = [], []
     with torch.cuda.device(dev):
         for scene in scenes:
-            packed = device_pack(scene, cell, z_cull=cfg.get("z_cull", False))
+            packed = device_pack(scene, cell, z_cull=cfg.get("z_cull", False), compact=compact)
             jax_ffi._terrain_material_check(packed, _STATE["info"])
             packed["material"] = scene.material_upload(cfg)
             tens = {}
@@ -481,7 +555,7 @@ def set_terrain(terrain, device=None, cell=1.0, *, world_terrain_id=None):
             _rc(f(dev, ctypes.byref(ptrs)), "the terrain upload")
         torch.cuda.synchronize(dev)
     _STATE["terrain_sand"] = packed["sand"]
-    _TERRAIN[dev] = dict(uploads=uploads, ids=ids, table=table, scenes=scenes, cell=cell)
+    _TERRAIN[dev] = dict(uploads=uploads, ids=ids, table=table, scenes=scenes, cell=cell, compact=compact)
 
 
 def _terrain_batch(dev, batch):
@@ -648,10 +722,12 @@ def _bind(lib, info):
         fns["terrain_rays"] = getattr(lib, f"{units[0]}_terrain_rays")
         extra = [i32] if info["terrain"].get("terrain_bank") else []
         fns["terrain_rays"].argtypes = [vp, i32, vp, vp, f32, vp, vp] + extra
-    for name in ("dk_torch_diag_fwd", "dk_torch_diag_bwd"):
-        fns[name] = getattr(lib, name)
+    fns["dk_torch_diag_fwd"] = lib.dk_torch_diag_fwd
     fns["dk_torch_diag_fwd"].argtypes = [vp, vp, i32, i32, i32, vp, vp]
-    fns["dk_torch_diag_bwd"].argtypes = [vp, vp, i32] + [vp] * 6
+    fns["dk_torch_diag_bwd_width"] = lib.dk_torch_diag_bwd_width
+    fns["dk_torch_diag_bwd_width"].argtypes = [vp, vp, i32] + [vp] * 6 + [i32]
+    fns["reduce_contacts"] = lib.dk_torch_reduce_contacts
+    fns["reduce_contacts"].argtypes = [vp, i32, vp, vp] + [i32] * 6 + [vp] * 3
     return fns
 
 
@@ -812,6 +888,66 @@ def contact_table(con, substeps=None):
     return out
 
 
+def reduce_contacts(raw_contacts, pair_to_slot, num_slots, substeps=SUBSTEPS, *, peaks=False):
+    """Reduce a step(contacts=True) buffer to world forces (B,S,L,3).
+
+    pair_to_slot is a contiguous int64 CUDA vector. Invalid pairs and slots
+    outside [0,L) are ignored. peaks=True also returns peak_pos and peak_normal
+    (B,L,3) of the individual contact with largest squared world force over S.
+    First table entry wins ties. Empty links return zeros. Last-only tables
+    require substeps=1. The CUDA kernel runs on the current stream. Differentiable
+    inputs use Torch operations to preserve the contact VJP.
+    """
+    import torch
+    dev = _ready(raw_contacts)
+    info = _STATE["info"]
+    mc, cw = info["maxcon"], info["con_words"]
+    if cw < 12 or not 1 <= substeps <= 32 or not 1 <= num_slots <= 65535:
+        raise ValueError("need force words, 1..32 substeps and 1..65535 link slots")
+    if substeps != 1 and (info.get("contact_forces") or {}).get("mode") != "substeps":
+        raise ValueError("multiple substeps require contact_forces='substeps'")
+    B, L, S = raw_contacts.shape[0], num_slots, substeps
+    _check("raw_contacts", raw_contacts, (B, _con_width(S)), dev)
+    _check("pair_to_slot", pair_to_slot, (pair_to_slot.numel(),), dev, torch.int64)
+    n = pair_to_slot.numel()
+    if not (torch.is_grad_enabled() and raw_contacts.requires_grad):
+        fn = _STATE["fns"]["reduce_contacts"]
+        force = raw_contacts.new_empty((B, S, L, 3))
+        pos = raw_contacts.new_empty((B, L, 3)) if peaks else None
+        normal = torch.empty_like(pos) if peaks else None
+        if B:
+            with _on(dev):
+                _rc(fn(torch.cuda.current_stream(dev).cuda_stream, B, _ptr(raw_contacts), _ptr(pair_to_slot),
+                       n, S, L, mc, cw, raw_contacts.shape[1], _ptr(force), _ptr(pos), _ptr(normal)),
+                    "contact reduction")
+    else:
+        table = raw_contacts[:, :S * mc * cw].reshape(B, S, mc, cw)
+        pair = table[..., 0].long()
+        slot = torch.cat((pair_to_slot, pair_to_slot.new_full((1,), L)))[pair.clamp(-1, n)]
+        slot = torch.where((slot >= 0) & (slot < L), slot, L)
+        xyz = []
+        for component in table[..., 8:11].unbind(-1):
+            out = table.new_zeros((B, S, L + 1))
+            out.scatter_add_(2, slot, torch.where(slot < L, component, 0.))
+            xyz.append(out[:, :, :L])
+        force = torch.stack(xyz, -1)
+        if peaks:
+            slot = slot.reshape(B, S * mc)
+            mag = table[..., 8:11].square().sum(-1).reshape(B, S * mc)
+            top = mag.new_full((B, L + 1), -1.).scatter_reduce_(1, slot, mag, "amax")
+            ids = torch.arange(S * mc, device=table.device)
+            idx = torch.where(mag == top.gather(1, slot), ids, S * mc)
+            first = slot.new_full((B, L + 1), S * mc).scatter_reduce_(1, slot, idx, "amin")[:, :L]
+            selected = table.reshape(B, S * mc, cw).gather(
+                1, first.clamp_max(S * mc - 1)[..., None].expand(-1, -1, cw))
+            values = torch.where((first < S * mc)[..., None], selected[..., 2:8], 0.)
+            pos, normal = values.split(3, dim=-1)
+    result = dict(force_xyz=force)
+    if peaks:
+        result.update(peak_pos=pos, peak_normal=normal)
+    return result
+
+
 def _sizes():
     i = _STATE["info"]
     return i["nq"], i["nv"], i["nu"], i["nbody"], i["rec_words"]
@@ -834,8 +970,12 @@ def _forward_impl(qpos, qvel, warm, ctrl, friction, com, iterations, substeps, t
     nq, nv, nu, nb, rec = _sizes()
     B = qpos.shape[0]
     _terrain_batch(dev, B)
+    scheduled = isinstance(ctrl, torch.Tensor) and ctrl.ndim == 3
+    if scheduled and not _STATE["info"]["ctrl_schedule"]:
+        raise _err("scheduled forward requires a forest build without BAM", ValueError)
     for name, x, shape in (("qpos", qpos, (B, nq)), ("qvel", qvel, (B, nv)), ("warm", warm, (B, nv)),
-                           ("ctrl", ctrl, (B, nu)), ("friction", friction, (B,)), ("com", com, (B, _com_words()))):
+                           ("ctrl", ctrl, (B, substeps, nu) if scheduled else (B, nu)),
+                           ("friction", friction, (B,)), ("com", com, (B, _com_words()))):
         _check(name, x, shape, dev)
     aw = int(_STATE["info"].get("act_words", 0))
     if aw and act is None:
@@ -862,7 +1002,8 @@ def _forward_impl(qpos, qvel, warm, ctrl, friction, com, iterations, substeps, t
     _LAST_CON[dev] = con
     work = torch.empty((max(int(fns["work_bytes"](B)), 1),), dtype=torch.uint8, device=qpos.device)
     st = torch.cuda.current_stream(dev).cuda_stream
-    _rc(fns["forward"](st, B, *map(_ptr, (qpos, qvel, warm, ctrl, friction, com)), iterations, substeps, _ptr(q1),
+    _rc(fns["forward"](st, B, *map(_ptr, (qpos, qvel, warm, ctrl, friction, com)), iterations,
+                       -substeps if scheduled else substeps, _ptr(q1),
                        _ptr(v1), _ptr(w1), _ptr(info), _ptr(con), _ptr(tp) if tape else None,
                        *((_ptr(act), _ptr(oact[0])) if aw else ()), _ptr(work)),
         "the forward launch")
@@ -910,13 +1051,16 @@ def _backward_impl(tape, friction, com, g_qpos, g_qvel, ctrl, kin_state, kin_cot
         _check("g_act", g_act, (B, aw), dev)
     elif act is not None or g_act is not None:
         raise _err("act= / g_act= belong to a build with the BAM servo model", ValueError)
-    if (v[0] == 2) != (ctrl is not None):
+    scheduled = ctrl is not None and ctrl.ndim == 3
+    if scheduled and (not _STATE["info"]["ctrl_schedule"] or not 1 <= substeps <= 32):
+        raise _err("scheduled backward requires a forest build without BAM and substeps in 1..32", ValueError)
+    if not scheduled and (v[0] == 2) != (ctrl is not None):
         raise _err("clamp_kv=2 (the soft clamp) needs the step's ctrl; 0 and 1 take none", ValueError)
     sur = _STATE["info"].get("contact_surrogate")
     if not sur and (cone_mu or impulse_clip):
         raise _err("cone_mu / impulse_clip need a library built with init(contact_surrogate=True)", ValueError)
     if ctrl is not None:
-        _check("ctrl", ctrl, (B, nu), dev)
+        _check("ctrl", ctrl, (B, substeps, nu) if scheduled else (B, nu), dev)
     cgrad = bool(_STATE["info"].get("contact_grad"))
     if g_contacts is not None:
         if not cgrad:
@@ -927,7 +1071,7 @@ def _backward_impl(tape, friction, com, g_qpos, g_qvel, ctrl, kin_state, kin_cot
     nov = int(_STATE["info"].get("obj_vel_words", 0))
     nov += int(_STATE["info"].get("obj_mat_words", 0))
     gq, gv = torch.empty((B, nq), **kw), torch.empty((B, nv), **kw)
-    gu = torch.empty((B, nu + (npw + 1 if npw else 0) + nov), **kw)
+    gu = torch.empty((B, (nu * substeps if scheduled else nu) + (npw + 1 if npw else 0) + nov), **kw)
     info = torch.empty((B,), dtype=torch.int32, device=tape.device)
     ga = [torch.empty((B, aw), **kw)] if aw else []
     if B == 0:
@@ -945,8 +1089,9 @@ def _backward_impl(tape, friction, com, g_qpos, g_qvel, ctrl, kin_state, kin_cot
         cq, cv = torch.empty((B, nq), **kw), torch.empty((B, nv), **kw)
         _rc(fns["kin_vjp"](st, B, _ptr(q1), _ptr(v1), _ptr(com), *map(_ptr, kin_cot), _ptr(g_qpos), _ptr(g_qvel),
                            _ptr(cq), _ptr(cv)), "the kinematics VJP launch")
-    _rc(fns["adjoint"][v](st, B, substeps, _ptr(tape), _ptr(friction), _ptr(com), _ptr(cq), _ptr(cv), _ptr(gq),
-                          _ptr(gv), _ptr(gu), _ptr(info), _ptr(ctrl), ctypes.c_float(clamp_soft),
+    _rc(fns["adjoint"][v](st, B, -substeps if scheduled else substeps, _ptr(tape), _ptr(friction), _ptr(com),
+                          _ptr(cq), _ptr(cv), _ptr(gq), _ptr(gv), _ptr(gu), _ptr(info), _ptr(ctrl),
+                          ctypes.c_float(clamp_soft),
                           *((_ptr(act), _ptr(g_act), _ptr(ga[0])) if aw else ()),
                           *((ctypes.c_float(cone_mu), ctypes.c_float(impulse_clip if impulse_clip else math.inf))
                             if sur else ()), *((_ptr(g_contacts),) if cgrad else ())),
@@ -1045,6 +1190,8 @@ def _custom_ops():
     def _(tape, friction, com, g_qpos, g_qvel, ctrl, kin_state, kin_cot, substeps, clamp_kv, normal, clamp_soft,
           act=None, g_act=None, cone_mu=0.0, impulse_clip=0.0, g_contacts=None):
         nq, nv, nu, _, _ = _fake_sizes()
+        if ctrl is not None and ctrl.ndim == 3:
+            nu *= substeps
         B = tape.shape[0]
         npw = int(_STATE["info"].get("param_words", 0))
         nov = int(_STATE["info"].get("obj_vel_words", 0)) + int(_STATE["info"].get("obj_mat_words", 0))
@@ -1091,8 +1238,9 @@ def _diag_forward(dev, st, info, tape, iterations, substeps):
 
 
 def _diag_backward(dev, st, gq, gv, gu, cq, cv, info):
-    _rc(_STATE["fns"]["dk_torch_diag_bwd"](st, _ptr(_DIAG[dev]), info.shape[0], *map(_ptr, (gq, gv, gu, cq, cv)),
-                                            _ptr(info)), "the backward diagnostics launch")
+    fn = _STATE["fns"]["dk_torch_diag_bwd_width"]
+    _rc(fn(st, _ptr(_DIAG[dev]), info.shape[0], *map(_ptr, (gq, gv, gu, cq, cv, info)), gu.shape[1]),
+        "the backward diagnostics launch")
 
 
 def set_diagnostics(enabled):
@@ -1203,12 +1351,13 @@ def _make_step_fn():
                 kin_state = [q1, v1]
                 kin_cot = [torch.zeros(s, dtype=torch.float32, device=q1.device) if g is None else g.contiguous()
                            for g, s in zip(g_kin, _kin_shapes(q1.shape[0]))]
-            gq, gv, gu, _ = _ops()["backward"](tp, friction, com, g_q1, g_v1, ctrl if clamp_kv == 2 else None,
+            gq, gv, gu, _ = _ops()["backward"](tp, friction, com, g_q1, g_v1,
+                                               ctrl if clamp_kv == 2 or ctrl.ndim == 3 else None,
                                                kin_state, kin_cot, substeps, clamp_kv, normal,
                                                0.0 if clamp_soft is None else clamp_soft, None, None, *sur, g_con)
             if grad_decay != 1.0:
                 gq, gv = gq * grad_decay, gv * grad_decay
-            gcom, gfr, nu = None, None, int(_STATE["info"]["nu"])
+            gcom, gfr, nu = None, None, ctrl.shape[-1] * (substeps if ctrl.ndim == 3 else 1)
             npw, nov = int(_STATE["info"].get("param_words", 0)), int(_STATE["info"].get("obj_vel_words", 0))
             nov += int(_STATE["info"].get("obj_mat_words", 0))
             if npw or nov:
@@ -1218,7 +1367,7 @@ def _make_step_fn():
                 gfr = gu[:, nu + npw].contiguous()
             if nov:
                 gcom[:, com.shape[1] - npw - nov:com.shape[1] - npw] = gu[:, gu.shape[1] - nov:]
-            gu = gu[:, :nu]
+            gu = gu[:, :nu].view_as(ctrl)
             return gq, gv, None, gu, gfr, gcom, None, None, None, None, None, None, None, None, None
 
     return _Step
@@ -1311,18 +1460,26 @@ def _last_con(x, substeps=SUBSTEPS):
 def step(qpos, qvel, warm, ctrl, friction, com, *, iterations=ITERATIONS, substeps=SUBSTEPS, clamp_kv=CLAMP_KV,
          normal=NORMAL, clamp_soft=None, grad_decay=GRAD_DECAY, kinematics=False, contacts=False, act=None,
          cone_mu=0.0, impulse_clip=None):
-    """One control step: (qpos', qvel', warm'); kinematics=True: (qpos', qvel', warm', qpos_n, xpos, xquat, cvel,
+    """ctrl is (B,nu) shared or (B,substeps,nu) with one gradient per substep. The latter uses
+    a forest build without BAM. grad_decay scales the incoming state gradient once per control interval.
+    One control step: (qpos', qvel', warm'); kinematics=True: (qpos', qvel', warm', qpos_n, xpos, xquat, cvel,
     subtree_com), the output state's kinematics. Options as jax_ffi.step (clamp_kv, normal, clamp_soft and
     grad_decay act on the backward only). Differentiable in qpos, qvel and ctrl when any input requires grad (then the
-    forward also writes the tape); warm' is not differentiable. contacts=True: the last substep's contact table
-    (B, maxcon * con_words) after warm', as jax_ffi.step (contact_table() decodes it; not differentiable; the tensor
-    last_contacts() reads, so eager mode only, not inside a captured CUDA graph). act: the BAM servo model's state
+    forward also writes the tape); warm' is not differentiable. contacts=True returns the raw contact buffer after
+    warm', covering all substeps for contact_forces="substeps". Decode it with contact_table() or reduce_contacts().
+    Contact gradients require a contact_grad build. act: the BAM servo model's state
     (B, info["act_words"]) in a BAM build (required there, refused elsewhere): (qpos', qvel', warm', act'[,
     contacts]), differentiable in act too (clamp_kv 0 or 1, the same there; no kinematics outputs; docs/actuators.md).
     cone_mu, impulse_clip: the backward's contact-gradient surrogates (as jax_ffi.step; a contact_surrogate build).
     On a forest model the library's kinematics kernels do not cover (info["kinematics_error"]), kinematics=True
     composes the step with nablaengine.dyn_query's kinematics of its output state (as jax_ffi.step)."""
     import torch
+    if isinstance(ctrl, torch.Tensor) and ctrl.ndim == 3:
+        if not _STATE:
+            _ready(qpos)
+        if not 1 <= substeps <= 32 or ctrl.shape != (qpos.shape[0], substeps, _STATE["info"]["nu"]):
+            raise _err("scheduled ctrl must have shape (B, substeps, nu), substeps in 1..32", ValueError)
+        ctrl = ctrl.contiguous()
     if kinematics and act is None and _forest_kin(qpos) is not None and not _STATE["info"].get("act_words"):
         r = step(qpos, qvel, warm, ctrl, friction, com, iterations=iterations, substeps=substeps, clamp_kv=clamp_kv,
                  normal=normal, clamp_soft=clamp_soft, grad_decay=grad_decay, contacts=contacts, cone_mu=cone_mu,
@@ -1417,7 +1574,8 @@ def forward(qpos, qvel, warm, ctrl, friction, com, *, iterations=ITERATIONS, sub
 def backward(tape, friction, com, g_qpos, g_qvel, *, substeps=SUBSTEPS, clamp_kv=CLAMP_KV, normal=NORMAL, ctrl=None,
              clamp_soft=None, kinematics=None, act=None, g_act=None, cone_mu=0.0, impulse_clip=None,
              g_contacts=None):
-    """The adjoint of one control step from its tape: (g_qpos, g_qvel, g_ctrl, info (B,) int32), as
+    """After a scheduled forward, pass ctrl=(B,S,nu) for every clamp mode to get per-substep gradients.
+    The adjoint of one control step from its tape: (g_qpos, g_qvel, g_ctrl, info (B,) int32), as
     jax_ffi.backward (kinematics: None or (qpos', qvel', g_qpos_n, g_xpos, g_xquat, g_cvel, g_subtree_com)). A BAM
     build: act (the step's input state) and g_act (the cotangent of act'; None: zeros) -> (g_qpos, g_qvel, g_ctrl,
     g_act, info), as jax_ffi.backward. cone_mu, impulse_clip: the contact-gradient surrogates (as jax_ffi.backward).
@@ -1448,20 +1606,26 @@ def backward(tape, friction, com, g_qpos, g_qvel, *, substeps=SUBSTEPS, clamp_kv
     if kinematics is not None and len(kc) != 5:
         raise _err("kinematics = (qpos', qvel', g_qpos_n, g_xpos, g_xquat, g_cvel, g_subtree_com)", ValueError)
     sur = _sur(cone_mu, impulse_clip)
-    r = tuple(_ops()["backward"](tape, friction, com, g_qpos, g_qvel, ctrl if soft is not None else None, ks, kc,
+    scheduled = ctrl is not None and ctrl.ndim == 3
+    r = tuple(_ops()["backward"](tape, friction, com, g_qpos, g_qvel,
+                                 ctrl if soft is not None or scheduled else None, ks, kc,
                                  int(substeps), int(clamp_kv), int(normal), 0.0 if soft is None else soft, None, None,
                                  *(sur if sur is not None else (0.0, 0.0)), g_contacts))
     nu = int(_STATE["info"]["nu"])
     npw, nov = int(_STATE["info"].get("param_words", 0)), int(_STATE["info"].get("obj_vel_words", 0))
     nom = int(_STATE["info"].get("obj_mat_words", 0))
+    if not (scheduled or npw or nov or nom):
+        return r
+    if scheduled:
+        nu *= int(substeps)
+    gu = r[2][:, :nu].view_as(ctrl) if scheduled else r[2][:, :nu]
+    extra = (r[2][:, nu:nu + npw], r[2][:, nu + npw]) if npw else ()
     gw = r[2].shape[1]
-    ov = (r[2][:, gw - nom - nov:gw - nom],) if nov else ()
-    ov += (r[2][:, gw - nom:],) if nom else ()
-    if npw:
-        return (r[0], r[1], r[2][:, :nu], r[3], r[2][:, nu:nu + npw], r[2][:, nu + npw]) + ov
-    if nov or nom:
-        return (r[0], r[1], r[2][:, :nu], r[3]) + ov
-    return r
+    if nov:
+        extra += (r[2][:, gw - nom - nov:gw - nom],)
+    if nom:
+        extra += (r[2][:, gw - nom:],)
+    return (r[0], r[1], gu, r[3]) + extra
 
 
 def _make_scale_fn():

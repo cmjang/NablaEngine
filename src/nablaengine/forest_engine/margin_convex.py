@@ -185,7 +185,7 @@ def _cylccd_instance(seg):
     seg = _sub(seg, disc, disc + "__device__ __forceinline__ bool cy_disc(const CGeom& a, const CGeom& b) {  // (margins 0: "
                "forest_engine.margin_convex)\n  return is_discrete(a.type, b.type) && a.margin == 0.f && b.margin == 0.f;\n"
                "}\n", "is_discrete")
-    seg = _sub(seg, "is_discrete(g1.type, g2.type)", "cy_disc(g1, g2)", "is_discrete calls", 4)
+    seg = _sub(seg, "is_discrete(g1.type, g2.type)", "cy_disc(g1, g2)", "is_discrete calls", 5)
     seg = _sub(seg, _SHRINK_OLD, _SHRINK_NEW, "gjk_phase's shrink")
     seg = _sub(seg, "if (rec && !use && r.dist != CV_FLOAT_MAX) cy_record_gjk(",
                "if (rec && !use && r.dist != CV_FLOAT_MAX && g1.margin == 0.f && g2.margin == 0.f) cy_record_gjk(",
@@ -201,8 +201,8 @@ def _cylccd_instance(seg):
                "distance)\n  const bool f1 = ", "cy_pair's distance")
     seg = _sub(seg, "else if (!needs_epa && r.dim > 0) {", "else if (!needs_epa && dist < g1.margin && r.dim > 0) {",
                "cy_pair's simplex face")
-    seg = _sub(seg, "    const real di = nc > 1 ? dists[i] : dist;\n    if (di < 0.f) sink_put(",
-               "    const real di = nc > 1 ? dists[i] + g1.margin : dist;\n    if (di < g1.margin) sink_put(",
+    seg = _sub(seg, "    const real di = nc > 1 || mb.cset == 1 ? dists[i] : dist;\n    if (di < 0.f) sink_put(",
+               "    const real di = nc > 1 || mb.cset == 1 ? dists[i] + g1.margin : dist;\n    if (di < g1.margin) sink_put(",
                "cy_pair's contacts")
     seg = _sub(seg, "  int cset;\n};", "  int cset;\n  real marg;  // the clip's margin (forest_engine.margin_convex)\n};",
                "CyBuf")

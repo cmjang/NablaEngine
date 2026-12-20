@@ -12,9 +12,16 @@ __device__ __forceinline__ T cyl_dot(const T* a, const T* b) { return a[0] * b[0
 template <class T>
 __device__ __forceinline__ T cyl_safe_div(T x, T y) { return x / (y != 0.f ? y : T(1e-15f)); }
 
-// plane (point pp, unit normal n) and cylinder (centre c, unit axis, radius r, half height hh): dist[4], pos[4][3]
+__device__ __forceinline__ float cyl_const(float x) { return x; }
+__device__ __forceinline__ D1 cyl_const(D1 x) { return D1(x.v); }
+
+// plane (point pp, unit normal n) and cylinder (centre c, unit axis, local x axis xax, radius r, half height hh):
+// dist[4], pos[4][3]. The direction of the lowest rim point follows MuJoCo C (engine_collision_primitive.c
+// mjc_PlaneCylinder): the tilt direction down to a tilt of 1e-15, the cylinder's x axis below. MuJoCo Warp switches
+// to the world's x axis below a tilt of 1e-6, which turns the three support points of a cylinder standing on its cap.
 template <class T>
-__device__ void cyl_plane_t(const T* pp, const T* n, const T* c, const T* axis_in, T r, T hh, T* dist, T* pos) {
+__device__ void cyl_plane_t(const T* pp, const T* n, const T* c, const T* axis_in, const T* xax, T r, T hh, T* dist,
+                            T* pos) {
   T ax[3] = {axis_in[0], axis_in[1], axis_in[2]};
   T prjaxis = cyl_dot(n, ax);
   if (prjaxis > 0.f) {  // the axis towards the plane
@@ -23,14 +30,18 @@ __device__ void cyl_plane_t(const T* pp, const T* n, const T* c, const T* axis_i
   }
   T dc[3] = {c[0] - pp[0], c[1] - pp[1], c[2] - pp[2]};
   T dist0 = cyl_dot(dc, n);
-  T vec[3];
-  for (int k = 0; k < 3; k++) vec[k] = ax[k] * prjaxis - n[k];  // -n without its axis component
+  // -n without its axis component, ax (ax . n) - n, as ax x (ax x n): in float32 the first form loses the tilt to
+  // rounding (its normal component is c * c - 1) once the axis is within 1e-3 of the normal
+  T w[3] = {ax[1] * n[2] - ax[2] * n[1], ax[2] * n[0] - ax[0] * n[2], ax[0] * n[1] - ax[1] * n[0]};
+  T vec[3] = {ax[1] * w[2] - ax[2] * w[1], ax[2] * w[0] - ax[0] * w[2], ax[0] * w[1] - ax[1] * w[0]};
   T len_sqr = cyl_dot(vec, vec);
-  if (len_sqr >= 1e-12f) {
+  if (len_sqr >= 1e-30f) {
     T s = cyl_safe_div(r, t_sqrt(len_sqr));
     for (int k = 0; k < 3; k++) vec[k] = vec[k] * s;
-  } else {  // the axis along the normal: the cylinder's world x
-    vec[0] = T(1.f) * r; vec[1] = T(0.f) * r; vec[2] = T(0.f) * r;
+    // below a tilt of 1e-6 the direction's derivative (of order r / tilt) is dropped, as on MuJoCo Warp's branch
+    if (!(len_sqr >= 1e-12f)) for (int k = 0; k < 3; k++) vec[k] = cyl_const(vec[k]);
+  } else {  // the axis along the normal: the cylinder's x axis
+    for (int k = 0; k < 3; k++) vec[k] = xax[k] * r;
   }
   T prjvec = cyl_dot(vec, n);
   for (int k = 0; k < 3; k++) ax[k] = ax[k] * hh;
@@ -96,9 +107,14 @@ __device__ T cyl_sphere_t(const T* sp, T sr, const T* c, const T* axis, T cr, T 
 }
 
 // the forward's and the replay's single float copies
-__device__ __noinline__ void cyl_plane(const float* pp, const float* n, const float* c, const float* axis, float r,
-                                       float hh, float* dist, float* pos) {
-  cyl_plane_t<float>(pp, n, c, axis, r, hh, dist, pos);
+__device__ __noinline__ void cyl_plane(const float* pp, const float* n, const float* c, const float* axis,
+                                       const float* xax, float r, float hh, float* dist, float* pos) {
+  cyl_plane_t<float>(pp, n, c, axis, xax, r, hh, dist, pos);
+}
+__device__ __forceinline__ void cyl_xaxis(const float* q, float* a) {  // a = q e_x (q = w, x, y, z), no contraction
+  a[0] = __fsub_rn(1.f, __fmul_rn(2.f, __fadd_rn(__fmul_rn(q[2], q[2]), __fmul_rn(q[3], q[3]))));
+  a[1] = __fmul_rn(2.f, __fadd_rn(__fmul_rn(q[1], q[2]), __fmul_rn(q[0], q[3])));
+  a[2] = __fmul_rn(2.f, __fsub_rn(__fmul_rn(q[1], q[3]), __fmul_rn(q[0], q[2])));
 }
 __device__ __noinline__ float cyl_sphere(const float* sp, float sr, const float* c, const float* axis, float cr,
                                          float hh, float* dist, float* pos, float* n) {
@@ -108,9 +124,10 @@ __device__ __noinline__ float cyl_sphere(const float* sp, float sr, const float*
 """
 
 FWD_PLANE = """    else if (t2 == 5) {  // plane-cylinder (g1_engine.cylinder)
-      float axis[3], fr[9], d4[4], p4[12];
+      float axis[3], xax[3], fr[9], d4[4], p4[12];
       zaxis_rn(q2, axis);
-      cyl_plane(p1, n, p2, axis, sz2[0], sz2[1], d4, p4);
+      cyl_xaxis(q2, xax);
+      cyl_plane(p1, n, p2, axis, xax, sz2[0], sz2[1], d4, p4);
       make_frame(n, fr);
       for (int i = 0; i < 4; i++)
         if (d4[i] < 0.f) add_contact(s, pair, i, d4[i], p4 + 3 * i, fr);
@@ -128,9 +145,10 @@ FWD_SPHERE = """  if (t1 == 1 && t2 == 5) {  // sphere-cylinder (g1_engine.cylin
 
 ADJ_PLANE = """    if (t2 == 5) {  // plane-cylinder (g1_engine.cylinder): the forward's contact `slot`, then its VJP over duals (the
       // cylinder's 6 pose directions; the frame is the plane's)
-      float axis[3], d4[4], p4[12];
+      float axis[3], xax[3], d4[4], p4[12];
       zaxis_rn(q2, axis);
-      cyl_plane(p1, n, p2, axis, sz2[0], sz2[1], d4, p4);
+      cyl_xaxis(q2, xax);
+      cyl_plane(p1, n, p2, axis, xax, sz2[0], sz2[1], d4, p4);
       *dist = d4[slot];
       for (int k = 0; k < 3; k++) pos[k] = p4[3 * slot + k];
       make_frame(n, fr);
@@ -139,15 +157,17 @@ ADJ_PLANE = """    if (t2 == 5) {  // plane-cylinder (g1_engine.cylinder): the f
         D1 P[3], N[3];
         for (int t = 0; t < 3; t++) { P[t] = D1(p1[t]); N[t] = D1(n[t]); }
         for (int j = 0; j < 6; j++) {
-          float ea[3] = {0.f, 0.f, 0.f}, ta[3];
+          float ea[3] = {0.f, 0.f, 0.f}, ta[3], tx[3];
           ea[j % 3] = 1.f;
           cross(ea, axis, ta);
-          D1 C[3], A[3], dd[4], pp[12];
+          cross(ea, xax, tx);
+          D1 C[3], A[3], X[3], dd[4], pp[12];
           for (int t = 0; t < 3; t++) {
             C[t] = D1(p2[t], j < 3 && t == j ? 1.f : 0.f);
             A[t] = D1(axis[t], j >= 3 ? ta[t] : 0.f);
+            X[t] = D1(xax[t], j >= 3 ? tx[t] : 0.f);
           }
-          cyl_plane_t<D1>(P, N, C, A, D1(sz2[0]), D1(sz2[1]), dd, pp);
+          cyl_plane_t<D1>(P, N, C, A, X, D1(sz2[0]), D1(sz2[1]), dd, pp);
           float gj = cot[0] * dd[slot].d;
           for (int t = 0; t < 3; t++) gj += cot[1 + t] * pp[3 * slot + t].d;
           gb[6 + j] = gj;
