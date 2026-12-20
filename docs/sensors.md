@@ -169,3 +169,32 @@ kernels and 2.01 ms with OptiX.
 
 - `scripts/sensors/sensor_grad_check.py`: first-order gradients against float64 central differences of `mj_ray`.
 - `scripts/sensors/sensor_grad_smooth_check.py`: smoothed gradients against a supersampled reference.
+
+## Software scene rays
+
+The software camera accepts the same boxes, heightfields, spheres, capsules,
+cylinders, ellipsoids and compiled convex hulls as the terrain uploader. Use the
+15-word object helpers from [terrain.md](terrain.md) for moving instances.
+A mesh slot references the uploaded terrain's template index. The software BVH
+uses a variable-length visibility mask for robot visual meshes.
+
+```python
+from nablaengine.sensors import robot_mesh
+from nablaengine.sensors.torch_rays import BodyScene, SceneRays
+
+visuals = robot_mesh.from_model(model, visual_mesh_ids)
+robot = SceneRays(robot=visuals, nbody=model.nbody, exclude_body=mount_id)
+moving = BodyScene(model, exclude_bodies=robot_body_ids)
+scan = torch_ffi.raycast(pos, rot, offsets, dirs, com=com, scene=moving,
+                         robot=robot, xpos=xpos, xquat=xquat)
+```
+
+Use a robot-only SceneRays for the optional robot argument. Pass body transforms
+in world coordinates with wxyz quaternions. BodyScene uses compiled geom offsets.
+Supply either packed `com` or explicit `objects` with shape (B,K,15). The original
+call remains static only. Extended calls (or `return_ids=True`) also return
+`geom_ids`. The high byte is 0 for box, 1 for heightfield, 2 for floor, 3 for
+slot, 4 for robot mesh, 5 for another static shape, 6 for BodyScene. The low
+24 bits index the corresponding group, except that group 5 uses the full terrain
+element index and group 6 the MJCF geom ID. Misses are -1. Warm up extended
+calls before graph capture. Keep the supplied objects and scene resources alive.

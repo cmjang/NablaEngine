@@ -2,12 +2,12 @@
 
 One thread per (world, ray). A ray is given in a per-world sensor frame (pos (B, 3), rot (B, 3, 3) row major): origin
 pos + rot off, direction rot dir (dir unit, off / dir (N, 3)); it is cast against
-  terrain    the static boxes and heightfields of a nablaengine.terrain.Terrain (pack(cell): its 2-D broad-phase grid),
+  terrain    the static primitives, convex hulls and heightfields of a nablaengine.terrain.Terrain (pack(cell): its 2-D broad-phase grid),
              walked cell by cell along the ray (2-D DDA), stopping at the first cell whose exit lies beyond the nearest
              hit; heightfields by a DDA over their cells (two triangles per cell, MuJoCo Warp's ray_hfield split along
              the (c, r)-(c+1, r+1) diagonal) plus their base box and side walls, as ray_hfield;
   floor      optionally the plane z = floor_z;
-  objects    per-world boxes (B, K, 15: pos, rot row major, half sizes; half size 0 = absent);
+  objects    per-world slots (B, K, 15: pos, rot row major, encoded sizes; half size 0 = absent);
   robot      triangle meshes, one per robot geom, each with a BVH (bvh.py), posed per world by its body's pose (xpos
              (B, nbody, 3), xquat (B, nbody, 4)) and the geom's local pose; meshes of exclude_body are skipped (the
              sensor's own body, as mjlab's RayCastSensor exclude_parent_body).
@@ -20,7 +20,11 @@ import os
 import subprocess
 from pathlib import Path
 
+from nablaengine.terrain_native import sensor_rays
+
 ID_BOX, ID_HFIELD, ID_FLOOR, ID_OBJECT, ID_ROBOT = 0 << 24, 1 << 24, 2 << 24, 3 << 24, 4 << 24
+
+ID_SHAPE = 5 << 24  # low bits: absolute terrain element index
 ID_MASK = (1 << 24) - 1
 
 SOURCE = r"""
@@ -28,6 +32,7 @@ SOURCE = r"""
 #include <math.h>
 #define TR_MINVAL 1e-15f
 #define TR_INF 1e30f
+#define ID_SHAPE (5 << 24)
 #define ID_BOX 0
 #define ID_HFIELD (1 << 24)
 #define ID_FLOOR (2 << 24)
@@ -85,7 +90,12 @@ struct Scene {
   const float *xpos, *xquat;  // (B, nbody, 3 / 4)
   float* mpose;  // work: (B, nmesh, MP) each mesh geom's world position, quaternion, its bounding sphere's centre
                  // from the sensor origin and the cosine of its angular radius from there (k_mesh_cull)
-  unsigned* mmask;  // work: (B, 2) the mesh geoms that can meet the sensor's ray cone (bit g)
+  const float *cap, *cyl, *spheres, *ellipsoids, *meshes, *c_mvert, *c_mpnorm;
+  const int *c_gmesh, *c_mvadr, *c_mpadr, *c_mpnum, *c_mpvadr, *c_mpvert;
+  const Scene* bank;
+  const int* ids;
+  int count;
+  unsigned* mmask;  // work: (B, max(2, ceil(nmesh/32))) the mesh geoms that can meet the sensor's ray cone (bit g)
 };
 
 __device__ __forceinline__ float dot3(const float* a, const float* b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
@@ -282,7 +292,9 @@ __device__ __forceinline__ void take(float d, int id, const float* n, float* bes
   if (d >= 0.f && (*best < 0.f || d < *best)) { *best = d; *bid = id; for (int k = 0; k < 3; k++) bn[k] = n[k]; }
 }
 
+""" + sensor_rays() + r"""
 // the terrain along the ray (2-D DDA over the broad-phase grid; up to maxd)
+template<bool Shapes>
 __device__ void cast_terrain(const Scene& S, const float* p, const float* v, float maxd, float* best, int* bid,
                              float* bn) {
   const float x0 = S.grid[0], y0 = S.grid[1], ic = S.grid[2];
@@ -320,7 +332,13 @@ __device__ void cast_terrain(const Scene& S, const float* p, const float* v, flo
       const int e = S.citems[k];
       float all[6], nn[3], d;
       if (e < nbox) { RSTAT(1, 1); const float* b = S.box + 15 * e; d = tr_box(b, b + 3, b + 12, p, v, all, nn); take(d, ID_BOX + e, nn, best, bid, bn); }
-      else {
+      else if (Shapes && S.cap && e >= nbox + int(S.grid[6])) {
+        int tt;
+        const float* row = terrain_round_row(S, e, &tt);
+        int mi = tt == 6 ? int((row - S.meshes)/19) : -1;
+        d = shape_ray(S, tt, row, mi, p, v, nn);
+        take(d, ID_SHAPE + e, nn, best, bid, bn);
+      } else {
         const int j = e - nbox;
         if (j == seen[0] || j == seen[1] || j == seen[2] || j == seen[3]) continue;
         seen[nseen & 3] = j;
@@ -338,6 +356,8 @@ __device__ void cast_terrain(const Scene& S, const float* p, const float* v, flo
     if (c < 0 || c >= nx || r < 0 || r >= ny) return;
   }
 }
+
+__host__ __device__ inline int mask_words(int n) { return n <= 64 ? 2 : (n + 31) / 32; }
 
 // per (world, mesh geom): its world pose into mpose, and whether its bounding sphere meets the sensor's ray cone
 // (apex pos, axis R e_x, half angle with cos ch / sin sh, length maxd) into mmask
@@ -365,21 +385,21 @@ __global__ void k_mesh_cull(Scene S, int B, const float* pos, const float* rot, 
     for (int k = 0; k < 3; k++) o[8 + k] = c[k];
     o[11] = dc > ri ? sqrtf(fmaxf(dc * dc - ri * ri, 0.f)) / dc : -2.f;  // cos of the angular radius; inside: always
   }
-  const float ax[3] = {rot[9 * w], rot[9 * w + 3], rot[9 * w + 6]}, rad = mg[11];
+  const float ax[3] = {rot[9 * w], rot[9 * w + 3], rot[9 * w + 6]}, rad = mg[11] + offmax;
   const float along = dot3(c, ax), d2 = dot3(c, c), perp = sqrtf(fmaxf(d2 - along * along, 0.f));
   // sphere vs cone: the distance from the centre to the cone surface (Eberly) below the radius, or the centre inside
-  bool keep = d2 <= rad * rad || (along * ch + perp * sh >= -rad && perp * ch - along * sh <= rad);
+  bool keep = ch < 0.f || d2 <= rad * rad || (along * ch + perp * sh >= -rad && perp * ch - along * sh <= rad);
   keep = keep && along <= maxd + rad && sqrtf(d2) <= maxd + rad;
   if (dot3(c, c) > (maxd + rad) * (maxd + rad)) keep = false;
   if (body == S.exclude_body) keep = false;
-  if (keep) atomicOr(S.mmask + 2 * w + (g >> 5), 1u << (g & 31));
+  if (keep) atomicOr(S.mmask + mask_words(S.nmesh) * w + (g >> 5), 1u << (g & 31));
 }
 
 // the robot's mesh geoms that can meet the ray cone (mmask), each in its frame (mpose), their BVH (two-sided
 // Moller-Trumbore), nearest child first
 __device__ void cast_robot(const Scene& S, int w, const float* p, const float* v, float* best, int* bid, float* bn) {
-  for (int h = 0; h < 2; h++) {
-    unsigned bits = S.mmask[2 * w + h];
+  for (int h = 0; h < mask_words(S.nmesh); h++) {
+    unsigned bits = S.mmask[mask_words(S.nmesh) * w + h];
     while (bits) {
       const int g = 32 * h + __ffs(bits) - 1;
       bits &= bits - 1u;
@@ -464,7 +484,8 @@ __device__ __forceinline__ void world_ray(int w, int n, const float* pos, const 
   mv3(R, dir + 3 * n, v);
 }
 
-// pass 1: the terrain, the floor and the objects (dist -1 for none or beyond maxd)
+// Keep the original specialized box/hfield path for scenes without new types.
+template<bool Shapes>
 __global__ void __launch_bounds__(RAY_BLOCK, STATIC_MINB) k_rays_static(Scene S, int B, int N, const float* pos, const float* rot, const float* off,
                               const float* dir, float maxd, float* dist, int* oid, float* onrm, int dpw) {
   const long long tid = (long long)blockIdx.x * blockDim.x + threadIdx.x;
@@ -476,16 +497,20 @@ __global__ void __launch_bounds__(RAY_BLOCK, STATIC_MINB) k_rays_static(Scene S,
   float best = -1.f, bn[3] = {0.f, 0.f, 0.f};
   int bid = -1;
   RSTAT(4, 1);
-  if (S.grid) cast_terrain(S, p, v, maxd, &best, &bid, bn);
+  const Scene& T = Shapes && S.bank ? S.bank[unsigned(S.ids[w]) < unsigned(S.count) ? S.ids[w] : 0] : S;
+  if (T.grid) cast_terrain<Shapes>(T, p, v, maxd, &best, &bid, bn);
   if (S.has_floor && fabsf(v[2]) > TR_MINVAL) {
     const float d = (S.floor_z - p[2]) / v[2], nf[3] = {0.f, 0.f, 1.f};
     take(d, ID_FLOOR, nf, &best, &bid, bn);
   }
-  for (int k = 0; k < S.nobj; k++) {
+  if (Shapes) for (int k = 0; k < S.nobj; k++) {
     const float* b = S.obj + ((size_t)w * S.nobj + k) * 15;
     if (!(b[12] > 0.f)) continue;
     float all[6], nn[3];
-    take(tr_box(b, b + 3, b + 12, p, v, all, nn), ID_OBJECT + k, nn, &best, &bid, bn);
+    const int tt = terrain_object_type(b);
+    float d = tt == 3 ? tr_box(b, b + 3, b + 12, p, v, all, nn)
+                      : shape_ray(T, tt, b, tt == 6 ? int(b[13]) : -1, p, v, nn);
+    take(d, ID_OBJECT + k, nn, &best, &bid, bn);
   }
   if (best > maxd) { best = -1.f; bid = -1; }
   dist[tid] = best;
@@ -499,7 +524,7 @@ __global__ void __launch_bounds__(RAY_BLOCK, ROBOT_MINB) k_rays_robot(Scene S, i
   const long long tid = (long long)blockIdx.x * blockDim.x + threadIdx.x;
   if (tid >= (long long)B * N) return;
   const int w = int(tid / N), n = int(tid % N);
-  if (!S.mmask[2 * w] && !S.mmask[2 * w + 1]) return;
+  if (S.nmesh <= 64 && !S.mmask[2 * w] && !S.mmask[2 * w + 1]) return;
   if (dpw) { off += (size_t)w * N * 3; dir += (size_t)w * N * 3; }
   float p[3], v[3];
   world_ray(w, n, pos, rot, off, dir, p, v);
@@ -523,12 +548,12 @@ extern "C" int dk_scene_rays_pw(cudaStream_t st, const Scene* S, int B, int N, c
   const long long n = (long long)B * N;
   if (n == 0) return 0;
   if (S->nmesh) {
-    if (S->nmesh > 64) return -1;
-    cudaMemsetAsync(S->mmask, 0, sizeof(unsigned) * 2 * B, st);
+    cudaMemsetAsync(S->mmask, 0, sizeof(unsigned) * mask_words(S->nmesh) * B, st);
     k_mesh_cull<<<(B * S->nmesh + 127) / 128, 128, 0, st>>>(*S, B, pos, rot, ch, sh, maxd, offmax);
   }
   const unsigned nb = (unsigned)((n + RAY_BLOCK - 1) / RAY_BLOCK);
-  k_rays_static<<<nb, RAY_BLOCK, 0, st>>>(*S, B, N, pos, rot, off, dir, maxd, dist, id, nrm, dpw);
+  if (S->cap || S->bank || S->nobj) k_rays_static<true><<<nb, RAY_BLOCK, 0, st>>>(*S, B, N, pos, rot, off, dir, maxd, dist, id, nrm, dpw);
+  else k_rays_static<false><<<nb, RAY_BLOCK, 0, st>>>(*S, B, N, pos, rot, off, dir, maxd, dist, id, nrm, dpw);
   if (S->nmesh) k_rays_robot<<<nb, RAY_BLOCK, 0, st>>>(*S, B, N, pos, rot, off, dir, maxd, dist, id, nrm, dpw);
   return (int)cudaGetLastError();
 }

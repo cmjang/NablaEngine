@@ -1191,6 +1191,9 @@ def library_sources(m, foot_pairs, forward_unit=False, target=None, terrain=None
                     f'float maxd, float* dist, float* nrm) {{\n'
                     f'  if (n > 0) k_terrain_rays<<<(n + 127) / 128, 128, 0, st>>>(n, pnt, vec, maxd, dist, nrm);\n'
                     f'  return (int)cudaGetLastError();\n}}\n')
+        if ter is not None and (terrain.z_cull or terrain.terrain_bank):
+            from nablaengine.terrain_native import scene_unit
+            src = scene_unit(src, terrain)
         units[f"{pfx}.cu"] = src
         defines[f"{pfx}.cu"] = [f"-DDK_ADJ_CLAMP_KV={v[0]}", f"-DDK_ADJ_NORMAL={v[1]}"]
         if os.environ.get("DK_ADJ_STAGE") and (E.forest or adj_stage(E, m) != adj_stage_default(E)):
@@ -1752,7 +1755,10 @@ def set_terrain(terrain, devices=None, cell=1.0):
     if not _STATE["info"].get("terrain"):
         raise RuntimeError("nablaengine.jax_ffi: set_terrain needs a terrain build: init(terrain=TerrainConfig(...))")
     from nablaengine.terrain import device_pack
-    packed = device_pack(terrain, cell)
+    cfg = _STATE["info"]["terrain"]
+    if cfg.get("terrain_bank"):
+        raise ValueError("terrain_bank requires the Torch uploader")
+    packed = device_pack(terrain, cell, z_cull=cfg.get("z_cull", False))
     _terrain_material_check(packed)
     packed["material"] = terrain.material_upload(_STATE["info"].get("terrain"))
     _STATE["terrain_sand"] = packed["sand"]

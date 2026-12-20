@@ -967,3 +967,65 @@ def apply_record(src):
     if (n, m) != (1, 1):
         raise RuntimeError(f'terrain_native: expected one replay and one VJP, found {n}, {m}')
     return src
+
+
+def scene_unit(src, cfg):
+    """Specialize only opt-in translation units, after forest and G1 hooks."""
+    def edit(old, new):
+        nonlocal src
+        if src.count(old) != 1:
+            raise ValueError(f"Expected one scene hook {old!r}")
+        src = src.replace(old, new)
+
+    if cfg.z_cull:
+        bounds = "const float* zi = g_ter.grid + 13 + 7 * int(g_ter.grid[12]) + 2 * e;"
+        a = "          int e = g_ter.citems[k];"
+        edit(a, a + "\n          " + bounds + """
+          if (p[2] + rb < zi[0] || p[2] - rb > zi[1]) continue;""")
+        a = "          const int e = g_ter.citems[k];"
+        edit(a, a + "\n          " + bounds + """
+          float endz = p[2] + (best >= 0.f ? fminf(best, maxd) : maxd) * v[2];
+          if (fmaxf(p[2], endz) < zi[0] || fminf(p[2], endz) > zi[1]) continue;""")
+    if cfg.terrain_bank:
+        # Physics and reverse kernels launch one block per world. Keep X as
+        # the world dimension for rays too, tiling the pattern along Y.
+        edit("__device__ TerrainPtrs g_ter;", """
+struct TerrainBank { const TerrainPtrs* rows; const int* ids; int count; };
+__device__ TerrainBank dk_bank;
+__device__ __forceinline__ const TerrainPtrs& world_terrain() {
+  unsigned id = dk_bank.ids[blockIdx.x];
+  return dk_bank.rows[id < unsigned(dk_bank.count) ? id : 0];
+}""")
+        edit("cudaMemcpyToSymbol(g_ter, p, sizeof(TerrainPtrs))", "cudaMemcpyToSymbol(dk_bank, p, sizeof(TerrainBank))")
+        if cfg.terrain_material:
+            edit("__device__ const float* g_tmat;", "")
+            edit("  if (e == cudaSuccess) e = cudaMemcpyToSymbol(g_tmat, (const void* const*)p + 10, sizeof(const float*));", "")
+            src = src.replace("g_tmat", "g_ter.material")
+        src = src.replace("g_ter.", "world_terrain().")
+        edit("  const int i = blockIdx.x * blockDim.x + threadIdx.x;\n  if (i >= n) return;\n  const float *p = pnt",
+             """  int jray = blockIdx.y * blockDim.x + threadIdx.x;
+  if (jray >= n) return;
+  const int i = blockIdx.x * n + jray;
+  const float *p = pnt""")
+        edit("float* nrm) {\n  if (n > 0) k_terrain_rays<<<(n + 127) / 128,",
+             "float* nrm, int worlds) {\n  if (n > 0) k_terrain_rays<<<dim3(worlds, (n + 127) / 128),")
+    return src
+
+
+def sensor_rays():
+    """Share the exact native intersection math with the standalone software ray caster."""
+    rows = FORWARD[FORWARD.index("__device__ const float* terrain_round_row"):FORWARD.index("__device__ bool terrain_is_box")]
+    rows = rows.replace("terrain_round_row(int e", "terrain_round_row(const Scene& g_ter, int e")
+    body = FORWARD[FORWARD.index("  float delta[3]", FORWARD.index("__device__ float terrain_round_ray")):]
+    body = body.replace("int mi=terrain_mesh_index(e,b);", "")
+    return rows + """
+__device__ __noinline__ float shape_ray(const Scene& g_ter, int tt, const float* b, int mi,
+                                       const float* p, const float* v, float* normal) {
+  if (tt == 6 && (!g_ter.grid || mi < 0 || mi >= int(g_ter.grid[12]))) return -1.f;
+  float ell[15];
+  if (tt == 7 && b[13] < 0.f) {
+    for (int i=0; i<15; ++i) ell[i]=b[i];
+    ell[13]=-ell[13];
+    b=ell;
+  }
+""" + body

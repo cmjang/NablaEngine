@@ -8,6 +8,11 @@ import numpy as np
 from nablaengine.sensors import raycore, raygrad
 
 
+_EXTRA = dict(cap="capsules", cyl="cylinders", spheres="spheres", ellipsoids="ellipsoids", meshes="meshes")
+_EXTRA.update({k: k for k in ("c_mvert", "c_mpnorm", "c_gmesh", "c_mvadr", "c_mpadr", "c_mpnum", "c_mpvadr", "c_mpvert")})
+_BASE = dict(box="boxes", hfh="hf_head", hfd="hf_data", grid="grid", hfi="hf_int", cstart="cell_start", citems="cell_items")
+
+
 class _Scene(ctypes.Structure):
     _fields_ = [("box", ctypes.c_void_p), ("hfh", ctypes.c_void_p), ("hfd", ctypes.c_void_p), ("grid", ctypes.c_void_p),
                 ("cellz", ctypes.c_void_p),
@@ -18,6 +23,8 @@ class _Scene(ctypes.Structure):
                 ("exclude_body", ctypes.c_int), ("mgeom", ctypes.c_void_p), ("mroot", ctypes.c_void_p),
                 ("nodeb", ctypes.c_void_p), ("nodei", ctypes.c_void_p), ("tri", ctypes.c_void_p),
                 ("xpos", ctypes.c_void_p), ("xquat", ctypes.c_void_p), ("mpose", ctypes.c_void_p),
+                *[(key, ctypes.c_void_p) for key in _EXTRA],
+                ("bank", ctypes.c_void_p), ("ids", ctypes.c_void_p), ("count", ctypes.c_int),
                 ("mmask", ctypes.c_void_p)]
 
 
@@ -29,6 +36,8 @@ def cell_tops(terrain, pk):
     (pos z + size z); -inf for an empty cell."""
     tops = [b[2] + float(np.abs(np.asarray(b[3:12]).reshape(3, 3)[2]) @ np.asarray(b[12:15])) for b in terrain.boxes]
     tops += [h[2] + abs(h[11]) * h[14] + abs(h[9]) * h[12] + abs(h[10]) * h[13] for h in terrain.hf_head]
+    if any(terrain.counts[2:]):
+        tops.extend(terrain.z_intervals()[len(tops):, 1])
     tops = np.asarray(tops + [0.0], np.float64)
     nx, ny = int(pk["grid"][3]), int(pk["grid"][4])
     start, items = pk["cell_start"], pk["cell_items"]
@@ -54,29 +63,40 @@ def _lib(arch):
 class SceneRays:
     """scene = SceneRays(device, terrain=None, cell=1.0, floor_z=None, robot=None (robot_mesh.load's dict), nbody=0,
     exclude_body=-1); scene.cast(pos, rot, off, dir, max_distance, xpos, xquat, objects) -> dist (B, N), id (B, N) int32,
-    normal (B, N, 3). objects: None or (B, K, 15) per-world boxes. grad="first_order": dist differentiable (autograd)
+    normal (B, N, 3). objects: None or (B, K, 15) per-world Terrain object slots. grad="first_order": dist differentiable (autograd)
     w.r.t. pos, rot, off, dir, xpos, xquat, objects (raygrad; the forward outputs are the same as grad="none")."""
 
-    def __init__(self, device="cuda", terrain=None, cell=1.0, floor_z=None, robot=None, nbody=0, exclude_body=-1):
+    def __init__(self, device="cuda", terrain=None, cell=1.0, floor_z=None, robot=None, nbody=0, exclude_body=-1,
+                 *, _uploaded=None):
         import torch
         self.torch, self.device = torch, torch.device(device)
         cc = torch.cuda.get_device_capability(self.device)
         self.lib = _lib(f"sm_{cc[0]}{cc[1]}")
-        t = lambda x, dt: torch.as_tensor(np.ascontiguousarray(x), dtype=dt, device=self.device)
+        def t(x, dt):
+            return torch.as_tensor(np.ascontiguousarray(x), dtype=dt, device=self.device)
         self._keep = []
         s = _Scene()
-        if terrain is not None:
-            pk = terrain.pack(cell)
+        if _uploaded is not None:
+            # Reuse the physics buffers. Only the DDA cell tops and descriptors are new.
+            desc = []
+            for scene, tensors in zip(_uploaded["scenes"], _uploaded["uploads"], strict=True):
+                entry = _Scene()
+                self._bind(entry, scene, scene.pack(_uploaded["cell"]), tensors)
+                desc.append(bytes(entry))
+            ids = _uploaded["ids"]
+            if ids is None:
+                s = entry
+            else:
+                bank = torch.tensor(list(b"".join(desc)), device=self.device, dtype=torch.uint8)
+                s.bank, s.ids, s.count = bank.data_ptr(), ids.data_ptr(), len(desc)
+                self._keep.extend([bank, ids])
+        elif terrain is not None:
+            from nablaengine.terrain import device_pack
+            pk = device_pack(terrain, cell)
+            keys = (_BASE | _EXTRA).values()
             arrs = {k: t(pk[k].reshape(-1) if pk[k].size else np.zeros(1), torch.int32 if pk[k].dtype == np.int32
-                         else torch.float32) for k in ("boxes", "hf_head", "hf_data", "grid", "hf_int", "cell_start",
-                                                       "cell_items")}
-            ct = cell_tops(terrain, pk)
-            arrs["cellz"] = t(ct, torch.float32)
-            s.zmax = float(ct.max())
-            self._keep += list(arrs.values())
-            s.box, s.hfh, s.hfd, s.grid, s.cellz = (arrs[k].data_ptr() for k in ("boxes", "hf_head", "hf_data", "grid",
-                                                                                  "cellz"))
-            s.hfi, s.cstart, s.citems = (arrs[k].data_ptr() for k in ("hf_int", "cell_start", "cell_items"))
+                         else torch.float32) for k in keys}
+            self._bind(s, terrain, pk, arrs)
         s.has_floor, s.floor_z = int(floor_z is not None), float(floor_z or 0.0)
         if robot is not None:
             r = {k: t(robot[k], torch.int32 if k in ("mroot", "nodei") else torch.float32)
@@ -91,6 +111,15 @@ class SceneRays:
         self.mbody32 = self.mbody.to(torch.int32)
         self.arch = f"sm_{cc[0]}{cc[1]}"
 
+    def _bind(self, s, terrain, pk, arrs):
+        ct = cell_tops(terrain, pk)
+        tops = self.torch.as_tensor(ct, device=self.device)
+        s.zmax, s.cellz = float(ct.max()), tops.data_ptr()
+        self._keep.extend([tops, *arrs.values()])
+        fields = _BASE | _EXTRA if any(terrain.counts[2:]) or terrain.mesh_data else _BASE
+        for name, key in fields.items():
+            setattr(s, name, arrs[key].data_ptr())
+
     def ray_vjp(self, coef, pos, rot, off, dirs, xpos, xquat, objects, dist, gid, nrm, spec=None,
                 min_cos=raygrad.MIN_COS, light=(0.0, 0.0, 0.0)):
         """The fused backward (raygrad_cuda, as jax_rays.ray_vjp): cotangents (pos, rot, xpos, xquat, objects) of the
@@ -103,7 +132,8 @@ class SceneRays:
         ptype, par = raygrad_cuda.params(spec, min_cos, light)
         A = raygrad_cuda.VjpArgs(B, N, nb, K, self.scene.nmesh, coef.shape[2], ptype, *[float(x) for x in par[:3]])
         A.acam[:], A.awld[:], A.light[:] = ([float(x) for x in par[i:i + 3]] for i in (3, 6, 9))
-        c = lambda x: x.detach().contiguous()
+        def c(x):
+            return x.detach().contiguous()
         ins = [c(pos), c(rot), c(off), c(dirs), c(xpos), c(xquat), c(objects), self.mbody32, c(dist), c(gid), c(nrm),
                c(coef)]
         out = torch.empty(B, 12 + 12 * (nb + K), device=self.device)
@@ -125,7 +155,8 @@ class SceneRays:
         per-pixel value tangent alone. Returns (image, aux)."""
         torch = self.torch
         B = pos.shape[0]
-        f = lambda x: x.to(self.device, torch.float32)
+        def f(x):
+            return x.to(self.device, torch.float32)
         nb = max(self.scene.nbody, 1)
         xpos = f(xpos) if xpos is not None else torch.zeros(B, nb, 3, device=self.device)
         xquat = f(xquat) if xquat is not None else torch.zeros(B, nb, 4, device=self.device)
@@ -146,7 +177,8 @@ class SceneRays:
         if grad == "first_order":
             torch = self.torch
             B = pos.shape[0]
-            f = lambda x: x.to(self.device, torch.float32)
+            def f(x):
+                return x.to(self.device, torch.float32)
             nb = max(self.scene.nbody, 1)
             xpos = f(xpos) if xpos is not None else torch.zeros(B, nb, 3, device=self.device)
             xquat = f(xquat) if xquat is not None else torch.zeros(B, nb, 4, device=self.device)
@@ -158,29 +190,38 @@ class SceneRays:
             raise ValueError(f"grad {grad!r}: 'none' or 'first_order'")
         torch = self.torch
         B, N = pos.shape[0], off.shape[0]
-        f = lambda x: x.to(self.device, torch.float32).contiguous()
+        def f(x):
+            return x.to(self.device, torch.float32).contiguous()
         pos, rot, off, dirs = f(pos), f(rot).reshape(B, 9), f(off), f(dirs)
         s = _Scene.from_buffer_copy(self.scene)
         keep = []
         if self.scene.nmesh:
             assert xpos is not None and xquat is not None, "robot meshes need the body poses xpos, xquat"
             xpos, xquat = f(xpos), f(xquat)
+            if xpos.shape != (B, s.nbody, 3) or xquat.shape != (B, s.nbody, 4):
+                raise ValueError(f"Expected xpos and xquat for {s.nbody} bodies")
             mpose = torch.empty(B, self.scene.nmesh, 12, device=self.device)
-            mmask = torch.empty(B, 2, dtype=torch.int32, device=self.device)
+            mmask = torch.empty(B, max(2, (s.nmesh+31)//32), dtype=torch.int32, device=self.device)
             keep += [xpos, xquat, mpose, mmask]
             s.xpos, s.xquat, s.mpose, s.mmask = xpos.data_ptr(), xquat.data_ptr(), mpose.data_ptr(), mmask.data_ptr()
         if objects is not None:
             objects = f(objects)
+            if objects.ndim != 3 or objects.shape[0] != B or objects.shape[2] != 15:
+                raise ValueError("objects must have shape (B, K, 15)")
             keep.append(objects)
             s.nobj, s.obj = objects.shape[1], objects.data_ptr()
         dist = torch.empty(B, N, device=self.device)
         gid = torch.empty(B, N, dtype=torch.int32, device=self.device)
         nrm = torch.empty(B, N, 3, device=self.device) if normals else None
         st = torch.cuda.current_stream(self.device).cuda_stream
-        cone = self._cone(dirs)
+        # No device-to-host reductions during graph capture. The enclosing
+        # sphere and per-mesh ray test still apply without the frustum test.
+        capture = s.nmesh and torch.cuda.is_current_stream_capturing()
+        cone = self._cone(dirs) if s.nmesh and not capture else (-1., 0.)
+        radius = 1e10 if capture else (float(off.norm(dim=1).max()) if N and s.nmesh else 0.)
         rc = self.lib.dk_scene_rays(st, ctypes.byref(s), B, N, pos.data_ptr(), rot.data_ptr(), off.data_ptr(),
                                     dirs.data_ptr(), float(max_distance), cone[0], cone[1],
-                                    float(off.norm(dim=1).max()) if N else 0.0, dist.data_ptr(),
+                                    radius, dist.data_ptr(),
                                     gid.data_ptr(), nrm.data_ptr() if normals else None)
         if rc:
             raise RuntimeError(f"dk_scene_rays failed ({rc})")
@@ -273,3 +314,64 @@ def _image_function():
 
     _LIB["img"] = CastImage
     return CastImage
+
+
+class BodyScene:
+    """Precompute MJCF collision geoms for batched body poses (MuJoCo wxyz).
+
+    Pass body IDs to exclude_bodies to hide the robot. By default only moving,
+    collidable geoms are selected. geom_ids can explicitly select a subset.
+    """
+    def __init__(self, model, device="cuda", *, exclude_bodies=(), geom_ids=None):
+        import mujoco
+        import torch
+        from nablaengine import terrain as t
+
+        self.nbody = model.nbody
+        G = mujoco.mjtGeom
+        bodies = model.geom_bodyid
+        excluded = set(exclude_bodies)
+        if geom_ids is None:
+            geom_ids = [g for g, b in enumerate(bodies) if model.body_weldid[b] and
+                        (model.geom_contype[g] or model.geom_conaffinity[g])]
+        ids = [g for g in geom_ids if bodies[g] not in excluded]
+        if not ids:
+            raise ValueError("No scene geometry selected")
+        meshes, rows = [], []
+        for g in ids:
+            kind, size = model.geom_type[g], model.geom_size[g]
+            R = np.empty(9)
+            mujoco.mju_quat2Mat(R, model.geom_quat[g])
+            args = (model.geom_pos[g], R)
+            if kind == G.mjGEOM_MESH:
+                row = t.mesh_object(*args, len(meshes))
+                meshes.append(g)
+            elif kind == G.mjGEOM_BOX:
+                row = t.box_object(*args, size)
+            elif kind == G.mjGEOM_ELLIPSOID:
+                row = t.ellipsoid_object(*args, size)
+            elif kind == G.mjGEOM_SPHERE:
+                row = t.sphere_object(*args, size[0])
+            elif kind in (G.mjGEOM_CAPSULE, G.mjGEOM_CYLINDER):
+                make = t.capsule_object if kind == G.mjGEOM_CAPSULE else t.cylinder_object
+                row = make(*args, *size[:2])
+            else:
+                raise ValueError(f"Unsupported dynamic geom {g} of type {kind}")
+            rows.append(row)
+        self.rays = SceneRays(device, terrain=t.Terrain.mesh_templates(model, meshes))
+        self.local = torch.as_tensor(np.stack(rows), device=device)
+        self.body = torch.as_tensor(bodies[ids], device=device, dtype=torch.long)
+        self.geom_ids = torch.tensor(ids, device=device, dtype=torch.int32)
+
+    def slots(self, xpos, xquat):
+        """Map (B, nbody, 3/4) to (B, K, 15), including compiled mesh frame offsets."""
+        import torch
+        if xpos is None or xquat is None or xpos.shape[1:] != (self.nbody, 3) or xquat.shape != (len(xpos), self.nbody, 4):
+            raise ValueError(f"Expected xpos/xquat for {self.nbody} bodies")
+        w, x, y, z = xquat.float().index_select(1, self.body).unbind(-1)
+        R = torch.stack((1-2*(y*y+z*z), 2*(x*y-w*z), 2*(x*z+w*y),
+                         2*(x*y+w*z), 1-2*(x*x+z*z), 2*(y*z-w*x),
+                         2*(x*z-w*y), 2*(y*z+w*x), 1-2*(x*x+y*y)), -1).unflatten(-1, (3, 3))
+        p = xpos.float().index_select(1, self.body) + (R * self.local[:, None, :3]).sum(-1)
+        rot = (R.unsqueeze(-1) * self.local[:, 3:12].reshape(-1, 1, 3, 3)).sum(-2)
+        return torch.cat((p, rot.flatten(-2), self.local[:, 12:].expand(len(p), -1, -1)), -1)

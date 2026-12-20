@@ -101,12 +101,25 @@ def load(mjcf, model, group=2, cache=None, simplify=0.0):
         return {k: z[k] for k in z.files}
     v = mujoco.MjModel.from_xml_path(str(src))
     geoms = [g for g in range(v.ngeom) if v.geom_type[g] == mujoco.mjtGeom.mjGEOM_MESH and v.geom_group[g] == group]
+    out = from_model(v, geoms, model=model, simplify=simplify)
+    if path is not None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        np.savez(path, **out)
+    return out
+
+
+def from_model(v, geoms, *, model=None, simplify=0.0):
+    """Build exact triangle BVHs for compiled mesh geom IDs, optionally remapping onto another body tree."""
+    if model is None:
+        model = v
+    if not len(geoms) or any(v.geom_type[g] != mujoco.mjtGeom.mjGEOM_MESH for g in geoms):
+        raise ValueError("Expected at least one mesh geom and no primitives")
     mgeom, mroot, nb_all, ni_all, tri_all, names, src_geom, rgba = [], [], [], [], [], [], [], []
     nnode = ntri = 0
     vd = None
     for g in geoms:
         name = v.body(v.geom_bodyid[g]).name
-        b = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, name)
+        b = int(v.geom_bodyid[g]) if v is model else mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, name)
         gpos, gquat = v.geom_pos[g], v.geom_quat[g]
         if b < 0:
             a = int(v.body_parentid[v.geom_bodyid[g]])
@@ -148,9 +161,6 @@ def load(mjcf, model, group=2, cache=None, simplify=0.0):
                nodeb=np.concatenate(nb_all).astype(np.float32), nodei=np.concatenate(ni_all).astype(np.int32),
                tri=np.concatenate(tri_all).astype(np.float32), names=np.asarray(names),
                source_geom=np.asarray(src_geom, np.int32), rgba=np.asarray(rgba, np.float32))
-    if path is not None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        np.savez(path, **out)
     return out
 
 
@@ -199,7 +209,8 @@ def primitive_mesh(gtype, size, segments=12):
     if gtype == T.mjGEOM_CYLINDER:
         r, h = size[0], size[1]
         th = 2 * np.pi * np.arange(segments) / segments
-        ring = lambda z: np.stack([r * np.cos(th), r * np.sin(th), np.full(segments, z)], -1)
+        def ring(z):
+            return np.stack([r * np.cos(th), r * np.sin(th), np.full(segments, z)], -1)
         v = np.concatenate([ring(-h), ring(h), [[0, 0, -h], [0, 0, h]]])
         f = _band_faces(2, segments)
         n = 2 * segments
@@ -245,8 +256,6 @@ def from_collision(model, body=None, segments=12, rgba=(0.55, 0.55, 0.57, 1.0)):
         per.setdefault(b, []).append(vb[f].reshape(-1, 9))
     if not per:
         raise ValueError("from_collision: no collision geoms on the robot's bodies")
-    if len(per) > 64:
-        raise ValueError(f"from_collision: {len(per)} bodies with collision geoms (the ray kernels take 64 meshes)")
     mgeom, mroot, nb_all, ni_all, tri_all, names = [], [], [], [], [], []
     nnode = ntri = 0
     for b, tris in sorted(per.items()):

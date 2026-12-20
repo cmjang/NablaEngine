@@ -259,3 +259,28 @@ blending). Measured: qvel against MuJoCo Warp (each foot contact with margin -k 
 - `scripts/forest_terrain_check.py`: terrain builds on the forest engine against the G1 engine.
 - `scripts/forest/contact_vjp_check.py`: slot and terrain materials.
 - `scripts/forest/sand_elem_check.py`: sand elements.
+
+## World-specific terrain banks and vertical bounds
+
+Torch builds can reserve a bank of independent static scenes. Each world sees one scene,
+including its grid, height samples, convex templates and material table.
+
+```python
+cfg = T.TerrainConfig(geoms="body", mode="native", terrain_bank=True, z_cull=True)
+torch_ffi.init(model=model, foot_pairs=feet, terrain=cfg)
+ids = torch.tensor([0, 1, 0], device="cuda", dtype=torch.int32)
+torch_ffi.set_terrain([room, stairs], cell=0.25, world_terrain_id=ids)
+```
+
+Use one contiguous CUDA int32 ID per world, in range at upload and during replay.
+Update the tensor in place between rollouts. Keep the scene upload and IDs fixed
+until backward completes. Recapture graphs after replacing buffers. Static element
+IDs and mesh slot indices are local to each selected terrain. Sand state uses
+shared element IDs and is unavailable with banks. Banks use the Torch uploader.
+
+`z_cull=True` independently enables two extra float32 bounds per static element.
+It rejects disjoint robot bounding spheres and finite ray segments before detailed
+tests. The lower bound stays open for heightfields to preserve below-base contacts.
+This option primarily helps vertically stacked scenes. Both options default to false.
+Kinematic slot counts range from 0 to 256, using the original 16-bit element field.
+Surface velocity and material gradients require additional per-slot shared storage.

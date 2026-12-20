@@ -7,7 +7,7 @@ from pathlib import Path
 import numpy as np
 
 from nablaengine.sensors import raycore, raygrad
-from nablaengine.sensors.torch_rays import _Scene, cell_tops
+from nablaengine.sensors.torch_rays import _EXTRA, _Scene, cell_tops
 
 _STATE = {}
 
@@ -55,16 +55,22 @@ def setup(terrain=None, cell=1.0, floor_z=None, robot=None, nbody=0, exclude_bod
             _STATE["optix_target"] = True
         ptx_code = Path(ptx).read_bytes()
     for d in devices or [d for d in jax.local_devices() if d.platform == "gpu"]:
-        put = lambda x, dt: jax.device_put(jnp.asarray(np.ascontiguousarray(x).reshape(-1) if np.size(x) else
-                                                       np.zeros(1), dt), d)
+        def put(x, dt):
+            return jax.device_put(jnp.asarray(np.ascontiguousarray(x).reshape(-1) if np.size(x) else
+                                                               np.zeros(1), dt), d)
         s = _Scene()
         arrs = []
         if terrain is not None:
-            pk = terrain.pack(cell)
+            from nablaengine.terrain import device_pack
+            pk = device_pack(terrain, cell)
             ent = dict(box=(pk["boxes"], jnp.float32), hfh=(pk["hf_head"], jnp.float32),
                        hfd=(pk["hf_data"], jnp.float32), grid=(pk["grid"], jnp.float32),
                        cellz=(cell_tops(terrain, pk), jnp.float32), hfi=(pk["hf_int"], jnp.int32),
                        cstart=(pk["cell_start"], jnp.int32), citems=(pk["cell_items"], jnp.int32))
+            if any(terrain.counts[2:]) or terrain.mesh_data:
+                if backend != "software":
+                    raise ValueError("Round and convex terrain requires the software ray backend")
+                ent.update({k: (pk[v], jnp.int32 if pk[v].dtype == np.int32 else jnp.float32) for k, v in _EXTRA.items()})
             s.zmax = float(np.max(ent["cellz"][0]))
             for k, (x, dt) in ent.items():
                 a = put(x, dt)
@@ -168,7 +174,8 @@ def cast(pos, rot, off, dirs, xpos=None, xquat=None, objects=None, max_distance=
         raise ValueError(f"grad {grad!r}: 'none' or 'first_order'")
     if "lib" not in _STATE:
         raise RuntimeError("nablaengine.sensors.jax_rays: setup() first")
-    f = lambda x: jnp.asarray(x, jnp.float32)
+    def f(x):
+        return jnp.asarray(x, jnp.float32)
     pos, rot, off, dirs = f(pos), f(rot), f(off), f(dirs)
     B, N = pos.shape[0], off.shape[-2]
     if off.ndim != dirs.ndim:
@@ -189,7 +196,7 @@ def cast(pos, rot, off, dirs, xpos=None, xquat=None, objects=None, max_distance=
     nm = max(_STATE["nmesh"], 1)
     out = (jax.ShapeDtypeStruct((B, N), jnp.float32), jax.ShapeDtypeStruct((B, N), jnp.int32),
            jax.ShapeDtypeStruct((B, N, 3), jnp.float32), jax.ShapeDtypeStruct((B, nm, 12), jnp.float32),
-           jax.ShapeDtypeStruct((B, 2), jnp.int32))
+           jax.ShapeDtypeStruct((B, max(2, (nm+31)//32)), jnp.int32))
     dist, gid, nrm, _, _ = jax.ffi.ffi_call("dk_scene_rays", out)(
         pos, rot.reshape(B, 3, 3), off, dirs, xpos, xquat, objects, max_distance=np.float32(max_distance),
         cone_cos=np.float32(ch), cone_sin=np.float32(sh), offset_max=np.float32(offmax), robot=np.int32(bool(robot)),
@@ -199,7 +206,8 @@ def cast(pos, rot, off, dirs, xpos=None, xquat=None, objects=None, max_distance=
 
 def _prep(pos, rot, off, dirs, xpos, xquat, objects):
     import jax.numpy as jnp
-    f = lambda x: jnp.asarray(x, jnp.float32)
+    def f(x):
+        return jnp.asarray(x, jnp.float32)
     pos, rot, off, dirs = f(pos), f(rot), f(off), f(dirs)
     B = pos.shape[0]
     nb = max(_STATE["nbody"], 1)

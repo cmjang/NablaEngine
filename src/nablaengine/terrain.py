@@ -25,7 +25,7 @@ TER_MAT_MODES = {"none": 0, "max": 1, "override": 2}
 TER_SAND_WORDS = 4
 TER_MAT_SAND_WORDS = TER_MAT_WORDS + TER_SAND_WORDS
 OBJ_E0 = 0xFF00
-MAX_OBJECTS = 64
+MAX_OBJECTS = (1 << 16) - OBJ_E0
 
 
 def pack_com(com, objects, velocities=None, materials=None):
@@ -222,7 +222,12 @@ class TerrainConfig:
     terrain_sand: bool = False
     sand_other: tuple = (1.0, 0.0, 0.0, 0.0)
 
+    terrain_bank: bool = False
+    z_cull: bool = False
+
     def __post_init__(self):
+        if self.terrain_bank and self.terrain_sand:
+            raise ValueError("terrain_bank requires terrain_sand=False (sand state uses shared element IDs)")
         if isinstance(self.geoms, str):
             if self.geoms not in ("feet", "body"):
                 raise ValueError(f"TerrainConfig.geoms {self.geoms!r}: 'feet', 'body' or a list of geom names / ids")
@@ -248,6 +253,10 @@ class TerrainConfig:
     def key(self):
         k = dict(geoms=self.geoms if isinstance(self.geoms, str) else list(self.geoms), floor=self.floor, cap_points=self.cap_points, mode=self.mode,
                  maxcon=self.maxcon)
+        if self.z_cull:
+            k["z_cull"] = True
+        if self.terrain_bank:
+            k["terrain_bank"] = True
         if self.objects:
             k["objects"] = int(self.objects)
         if self.object_velocity:
@@ -571,6 +580,31 @@ class Terrain:
             out.append(np.r_[xy.min(0), xy.max(0)])
         return np.asarray(out, np.float64).reshape(-1, 4)
 
+    def z_intervals(self):
+        """Conservative world Z bounds in element order, including asymmetric compiled hulls."""
+        out = []
+        for rows in (self.boxes, self.hf_head, self.capsules, self.cylinders, self.spheres, self.ellipsoids):
+            for b in rows:
+                axis = b[9:12]
+                if rows is self.hf_head:
+                    # Analytic heightfields can remain active below their base.
+                    out.append((-np.inf, b[2] + np.abs(axis) @ np.r_[b[12:14], max(b[14:16])]))
+                    continue
+                if rows is self.capsules or rows is self.cylinders:
+                    dz = abs(axis[2]) * b[13] + b[12] * (1 if rows is self.capsules else np.linalg.norm(axis[:2]))
+                elif rows is self.spheres:
+                    dz = b[12]
+                elif rows is self.ellipsoids:
+                    dz = np.linalg.norm(axis * b[12:15])
+                else:
+                    dz = np.abs(axis) @ b[12:15]
+                out.append((b[2] - dz, b[2] + dz))
+        for i, b in enumerate(self.meshes):
+            z = self._vertices(self.mesh_data["c_gmesh"][i]) @ b[9:12] + b[2]
+            out.append((z.min(), z.max()))
+        z = np.asarray(out, np.float64).reshape(-1, 2)
+        return (z + (1 + np.abs(z)) * [-1e-5, 1e-5]).astype(np.float32)
+
     def pack(self, cell=1.0):
         """Float32 poses, integer tables and XY grid in counts order.
         Preserve the six- or nine-word grid for scenes using the original types.
@@ -673,7 +707,7 @@ def robot_terrain_geoms(m, foot_pairs, which):
     return out
 
 
-def device_pack(terrain, cell=1.0):
+def device_pack(terrain, cell=1.0, *, z_cull=False):
     """Device ABI: grid header, mesh template count and bounds, and rows with cached wxyz quaternions.
 
     The public pack/serialization format remains compatible with legacy terrain.
@@ -722,4 +756,6 @@ def device_pack(terrain, cell=1.0):
                 q[c+1] = (R[c,a]+R[a,c])/den
             out[i, 15:] = q / np.linalg.norm(q)
         packed[name] = out
+    if z_cull:
+        packed["grid"] = np.concatenate((packed["grid"], terrain.z_intervals().ravel()))
     return packed

@@ -430,31 +430,67 @@ def _load(torch, dev, artifact, model_dir, model, foot_pairs, terrain=None, com_
 _TERRAIN = {}
 
 
-def set_terrain(terrain, device=None, cell=1.0):
-    """Upload a nablaengine.terrain.Terrain to device (default the current one) for a terrain build (init(terrain=));
-    replaces the previous one on that device. cell: the broad-phase grid's cell size in metres."""
+class _Bank(ctypes.Structure):
+    _fields_ = [("rows", ctypes.c_void_p), ("ids", ctypes.c_void_p), ("count", ctypes.c_int)]
+
+
+def set_terrain(terrain, device=None, cell=1.0, *, world_terrain_id=None):
+    """Upload one Terrain or, with terrain_bank=True, a sequence and contiguous CUDA int32 (B,) IDs.
+
+    The selector is borrowed. Update it in place between independent rollouts only.
+    Keep the upload and IDs unchanged until the last corresponding backward finishes.
+    """
     import torch
+    from nablaengine import jax_ffi
+    from nablaengine.terrain import device_pack
     dev = _device_index(device)
     init(dev)
-    if "set_terrain" not in _STATE["fns"]:
+    cfg = _STATE["info"].get("terrain")
+    if not cfg:
         raise _err("set_terrain needs a terrain build: init(terrain=TerrainConfig(...))", RuntimeError)
-    from nablaengine.terrain import device_pack
-    packed = device_pack(terrain, cell)
-    from nablaengine import jax_ffi
-    jax_ffi._terrain_material_check(packed, _STATE["info"])
-    packed["material"] = terrain.material_upload(_STATE["info"].get("terrain"))
-    _STATE["terrain_sand"] = packed["sand"]
-    order = DEVICE_ORDER
+    bank = cfg.get("terrain_bank")
+    scenes = list(terrain) if isinstance(terrain, (list, tuple)) else [terrain]
+    ids = world_terrain_id
+    if bank:
+        if ids is None or ids.ndim != 1 or not ids.numel() or not scenes:
+            raise ValueError("terrain_bank needs nonempty terrains and world_terrain_id (B,)")
+        _check("world_terrain_id", ids, ids.shape, dev, torch.int32)
+        if ids.min().item() < 0 or ids.max().item() >= len(scenes):
+            raise ValueError("world_terrain_id outside the terrain bank")
+    elif len(scenes) != 1 or ids is not None:
+        raise ValueError("build with TerrainConfig(terrain_bank=True) for multiple terrains")
+    uploads, rows = [], []
     with torch.cuda.device(dev):
-        tens = {k: torch.from_numpy(np.ascontiguousarray(packed[k]).reshape(-1)).to(f"cuda:{dev}") for k in order}
-        for k in order:
-            if tens[k].numel() == 0:
-                tens[k] = torch.zeros(1, dtype=tens[k].dtype, device=f"cuda:{dev}")
-        ptrs = (ctypes.c_void_p * len(order))(*[tens[k].data_ptr() for k in order])
+        for scene in scenes:
+            packed = device_pack(scene, cell, z_cull=cfg.get("z_cull", False))
+            jax_ffi._terrain_material_check(packed, _STATE["info"])
+            packed["material"] = scene.material_upload(cfg)
+            tens = {}
+            for k in DEVICE_ORDER:
+                x = np.ascontiguousarray(packed[k]).reshape(-1)
+                tens[k] = torch.from_numpy(x if x.size else np.zeros(1, x.dtype)).to(f"cuda:{dev}")
+            uploads.append(tens)
+            rows.append([tens[k].data_ptr() for k in DEVICE_ORDER])
+        table = None
+        if bank:
+            table = torch.tensor(rows, dtype=torch.int64, device=dev)
+            ptrs = _Bank(table.data_ptr(), ids.data_ptr(), len(rows))
+        else:
+            ptrs = (ctypes.c_void_p * len(DEVICE_ORDER))(*rows[0])
         for f in _STATE["fns"]["set_terrain"]:
-            _rc(f(dev, ctypes.cast(ptrs, ctypes.c_void_p)), "the terrain upload")
+            _rc(f(dev, ctypes.byref(ptrs)), "the terrain upload")
         torch.cuda.synchronize(dev)
-    _TERRAIN[dev] = tens
+    _STATE["terrain_sand"] = packed["sand"]
+    _TERRAIN[dev] = dict(uploads=uploads, ids=ids, table=table, scenes=scenes, cell=cell)
+
+
+def _terrain_batch(dev, batch):
+    if (_STATE["info"].get("terrain") or {}).get("terrain_bank"):
+        if dev not in _TERRAIN or len(_TERRAIN[dev]["ids"]) != batch:
+            raise ValueError("set_terrain world_terrain_id must match the batch size")
+        return True
+    return False
+
 
 
 
@@ -492,14 +528,16 @@ def _yaw_rotation(rot):
     return out
 
 
-def raycast(pos, rot, offsets, directions, alignment="base", max_distance=10.0):
+def raycast(pos, rot, offsets, directions, alignment="base", max_distance=10.0, *,
+            objects=None, com=None, scene=None, robot=None, xpos=None, xquat=None, return_ids=False):
     """Height scan / depth rays against the terrain of a terrain build (set_terrain), as mjlab's RayCastSensor: rays
     from the frame at pos (B, 3) with rotation rot (B, 3, 3; e.g. a body's from kinematics()), pattern offsets and unit
     directions (N, 3) in the frame (grid_pattern), alignment "base" (the frame's rotation), "yaw" (its yaw only) or
     "world" (none). Returns dict(distances (B, N): to the nearest terrain hit, -1 for none or beyond max_distance,
     normals_w (B, N, 3): its world normal (0 for none), hit_pos_w (B, N, 3): the hit (the ray origin for none)).
-    Only the terrain is hit (not the robot's geoms); forward only (no gradient). Intersections are MuJoCo Warp's
-    ray_box / ray_hfield."""
+    Static by default. Pass objects (B,K,15) or packed com for slots. Pass sensors.torch_rays.BodyScene
+    with xpos and xquat for moving MJCF geometry. Extended calls also return geom_ids (raycore categories,
+    6 << 24 plus original geom ID for BodyScene). Warm up once outside graph capture. Forward only."""
     import torch
     dev = _device_index(pos.device)
     init(dev)
@@ -514,17 +552,53 @@ def raycast(pos, rot, offsets, directions, alignment="base", max_distance=10.0):
     else:
         raise ValueError(f"alignment {alignment!r}: 'base', 'yaw' or 'world'")
     B, N = pos.shape[0], offsets.shape[0]
+    bank = _terrain_batch(dev, B)
     origins = (pos.unsqueeze(1) + torch.einsum("bij,nj->bni", R, offsets)).contiguous()
     rays = torch.einsum("bij,nj->bni", R, directions).contiguous()
-    dist = torch.empty((B, N), dtype=torch.float32, device=pos.device)
-    nrm = torch.empty((B, N, 3), dtype=torch.float32, device=pos.device)
-    with torch.cuda.device(dev):
-        st = torch.cuda.current_stream(dev).cuda_stream
-        _rc(_STATE["fns"]["terrain_rays"](st, B * N, origins.data_ptr(), rays.data_ptr(), float(max_distance),
-                                          dist.data_ptr(), nrm.data_ptr()), "the terrain rays")
+    gid = None
+    if objects is not None or com is not None or scene is not None or robot is not None or return_ids:
+        from nablaengine.sensors.raycore import ID_MASK
+        from nablaengine.sensors.torch_rays import SceneRays
+        if com is not None:
+            if objects is not None:
+                raise ValueError("Supply objects or com, not both")
+            _check("com", com, (B, _com_words()), dev)
+            start, width = _STATE["info"]["com_layout"].get("objects", (0, 0))
+            objects = com[:, start:start+width].reshape(B, width // 15, 15)
+        data = _TERRAIN.get(dev)
+        if data is None:
+            raise ValueError("set_terrain before casting extended rays")
+        with torch.no_grad(), torch.cuda.device(dev):
+            if "rays" not in data:
+                data["rays"] = SceneRays(pos.device, _uploaded=data)
+            args = (pos, R, offsets, directions, max_distance)
+            dist, gid, nrm = data["rays"].cast(*args, objects=objects, normals=True)
+            if robot is not None:
+                d, mesh, normal = robot.cast(*args, xpos=xpos, xquat=xquat, normals=True)
+                closer = (d >= 0) & ((dist < 0) | (d < dist))
+                gid = torch.where(closer, mesh, gid)
+                dist = torch.where(closer, d, dist)
+                nrm = torch.where(closer[..., None], normal, nrm)
+            if scene is not None:
+                d, slot, normal = scene.rays.cast(*args, objects=scene.slots(xpos, xquat), normals=True)
+                closer = (d >= 0) & ((dist < 0) | (d < dist))
+                body_ids = scene.geom_ids[slot.clamp_min(0) & ID_MASK]
+                gid = torch.where(closer, (6 << 24) + body_ids, gid)
+                dist = torch.where(closer, d, dist)
+                nrm = torch.where(closer[..., None], normal, nrm)
+    else:
+        dist = torch.empty((B, N), dtype=torch.float32, device=pos.device)
+        nrm = torch.empty((B, N, 3), dtype=torch.float32, device=pos.device)
+        with torch.cuda.device(dev):
+            st = torch.cuda.current_stream(dev).cuda_stream
+            _rc(_STATE["fns"]["terrain_rays"](st, N if bank else B * N, origins.data_ptr(), rays.data_ptr(), float(max_distance),
+                                              dist.data_ptr(), nrm.data_ptr(), *([B] if bank else [])), "the terrain rays")
     hit = dist >= 0
     hit_pos = torch.where(hit.unsqueeze(-1), origins + rays * dist.clamp(min=0).unsqueeze(-1), origins)
-    return dict(distances=dist, normals_w=nrm, hit_pos_w=hit_pos)
+    result = dict(distances=dist, normals_w=nrm, hit_pos_w=hit_pos)
+    if gid is not None:
+        result["geom_ids"] = gid
+    return result
 
 def _device_index(device):
     import torch
@@ -572,7 +646,8 @@ def _bind(lib, info):
             f.argtypes = [i32, vp]
             fns["set_terrain"].append(f)
         fns["terrain_rays"] = getattr(lib, f"{units[0]}_terrain_rays")
-        fns["terrain_rays"].argtypes = [vp, i32, vp, vp, f32, vp, vp]
+        extra = [i32] if info["terrain"].get("terrain_bank") else []
+        fns["terrain_rays"].argtypes = [vp, i32, vp, vp, f32, vp, vp] + extra
     for name in ("dk_torch_diag_fwd", "dk_torch_diag_bwd"):
         fns[name] = getattr(lib, name)
     fns["dk_torch_diag_fwd"].argtypes = [vp, vp, i32, i32, i32, vp, vp]
@@ -758,6 +833,7 @@ def _forward_impl(qpos, qvel, warm, ctrl, friction, com, iterations, substeps, t
         _kin_lib()
     nq, nv, nu, nb, rec = _sizes()
     B = qpos.shape[0]
+    _terrain_batch(dev, B)
     for name, x, shape in (("qpos", qpos, (B, nq)), ("qvel", qvel, (B, nv)), ("warm", warm, (B, nv)),
                            ("ctrl", ctrl, (B, nu)), ("friction", friction, (B,)), ("com", com, (B, _com_words()))):
         _check(name, x, shape, dev)
@@ -813,6 +889,7 @@ def _backward_impl(tape, friction, com, g_qpos, g_qvel, ctrl, kin_state, kin_cot
         _kin_lib()
     nq, nv, nu, nb, rec = _sizes()
     B = tape.shape[0]
+    _terrain_batch(dev, B)
     for name, x, shape in (("tape", tape, (B, substeps * rec)), ("friction", friction, (B,)), ("com", com, (B, _com_words())),
                            ("g_qpos", g_qpos, (B, nq)), ("g_qvel", g_qvel, (B, nv))):
         _check(name, x, shape, dev)
