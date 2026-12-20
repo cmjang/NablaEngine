@@ -13,7 +13,7 @@ def device(forest=False, m=None):
     # One DN pass for all six robot tangents, independent of DK_CCD_NT on model pairs.
     # Keep the large EPA and clipping routines out of line. Inlining all
     # their support queries and simplex subproblems overwhelms ptxas on DN.
-    common = ('cv_epa', 'cy_multicontact', 'cy_polygon_clip', 'polytope3', 'cv_support', 'attach_face')
+    common = ('cv_epa_c', 'cy_multicontact', 'cy_polygon_clip', 'polytope3', 'cv_support', 'attach_face')
     dual = common + ('S1D', 'S2D', 'S3D', 'cy_box_face', 'cy_cylinder_face', 'cy_vertex',
                      'cy_box_normals', 'cy_box_edge_normals', 'epa_witness', 'ray_triangle', 'epa_support')
     core = (cylccd.instantiate('cycr', 'RF', common, split_mesh=True)
@@ -32,6 +32,7 @@ def device(forest=False, m=None):
     # and D1. Qualify these calls when the model itself contains cylinders.
     src = src.replace('cyc_geom<RF>', 'terrain_ccd::cyc_geom<RF>')
     src = src.replace('cyc_cgeom<cycr::', 'terrain_ccd::cyc_cgeom<cycr::')
+    src = src.replace('cyl_const', 'terrain_const')
     src = src.replace('cyl_dot', 'terrain_dot').replace('cyl_safe_div', 'terrain_safe_div')
     src = src.replace('DN_K', 'TCY_NT_WIDTH').replace('DK_DN_DEVICE', 'DK_TERRAIN_DN_DEVICE')
     src = src.replace('DN_SIGNED_TANGENTS', 'TCY_SIGNED_TANGENTS')
@@ -494,7 +495,11 @@ __device__ float terrain_round_ray(int e, const float* p, const float* v, float*
 
 def adjoint():
     from nablaengine.g1_engine import cylccd
-    code = cylccd.ADJ_FN.replace('int cyc_adj(int t1,', 'int cyc_adj(int e, bool robot_first, int t1,')
+    code = cylccd.ADJ_FN.replace(
+        "// the forward's contact `slot` of a convex pair with a cylinder",
+        "// terrain_native: forward's contact `slot` of a convex pair with a cylinder",
+    )
+    code = code.replace('int cyc_adj(int t1,', 'int cyc_adj(int e, bool robot_first, int t1,')
     code = code.replace('const int g1 = (int)(s1 - c_gsize) / 3, g2 = (int)(s2 - c_gsize) / 3;',
                                  'const int g1 = t1 == 6 ? terrain_mesh_index(e, p1) : 0, g2 = t2 == 6 ? terrain_mesh_index(e, p2) : 0;')
     code = code.replace('CSink', 'RoundSink')
@@ -969,7 +974,32 @@ def apply_record(src):
     return src
 
 
-def scene_unit(src, cfg):
+# Dense CSR starts at zero. A negative first word signals the cropped CSR
+# layout in Terrain.pack. Merge the two sorted runs to keep element order
+# (including equal-distance ray hits). No change to TerrainPtrs.
+CELL_ITERATOR = r"""
+struct TerrainCell {
+  const int* ids;
+  int i, end, j, ng;
+  __device__ TerrainCell(const int* start, const int* items, int nx, int r, int c, bool globals=true)
+      : ids(items), i(0), end(0), j(0), ng(0) {
+    if (start[0] < 0) {
+      if (globals && c <= start[1] && r <= start[2]) ng = -start[0];
+      c -= start[3]; r -= start[4]; nx = start[5];
+      if ((unsigned)c >= (unsigned)nx || (unsigned)r >= (unsigned)start[6]) return;
+      start += 7;
+    }
+    i = start[r * nx + c]; end = start[r * nx + c + 1];
+  }
+  __device__ bool more() const { return i < end || j < ng; }
+  __device__ int next() {
+    return (j < ng && (i == end || ids[j] < ids[i])) ? ids[j++] : ids[i++];
+  }
+};
+"""
+
+
+def scene_unit(src, cfg, *, compact_grid=False):
     """Specialize only opt-in translation units, after forest and G1 hooks."""
     def edit(old, new):
         nonlocal src
@@ -986,6 +1016,16 @@ def scene_unit(src, cfg):
         edit(a, a + "\n          " + bounds + """
           float endz = p[2] + (best >= 0.f ? fminf(best, maxd) : maxd) * v[2];
           if (fmaxf(p[2], endz) < zi[0] || fminf(p[2], endz) > zi[1]) continue;""")
+    if compact_grid:
+        # Use the exact same cell traversal as dense terrain. A covering box
+        # first intersects a collision query at its clamped lower-left cell.
+        marker = "#define TR_PAD 1e-3f"
+        edit(marker, CELL_ITERATOR + marker)
+        loop = "for (int k = g_ter.cstart[r * nx + c]; k < g_ter.cstart[r * nx + c + 1]; k++) {"
+        for decl, extra in (("int", ", c == c0 && r == r0"), ("const int", "")):
+            edit(loop + "\n          " + decl + " e = g_ter.citems[k];",
+                 "for (TerrainCell it(g_ter.cstart, g_ter.citems, nx, r, c" + extra + "); it.more();) {"
+                 "\n          " + decl + " e = it.next();")
     if cfg.terrain_bank:
         # Physics and reverse kernels launch one block per world. Keep X as
         # the world dimension for rays too, tiling the pattern along Y.
