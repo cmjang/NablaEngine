@@ -452,6 +452,9 @@ __device__ void cast_robot(const Scene& S, int w, const float* p, const float* v
           for (int k = 0; k < 3; k++) { e1[k] = T[3 + k] - T[k]; e2[k] = T[6 + k] - T[k]; }
           cross(lv, e2, pv);
           const float det = dot3(e1, pv);
+#ifdef DK_CULL_BACKFACES
+          if (det <= 0.f) continue;  // MJWarp rays skip exits through robot visual meshes
+#endif
           if (fabsf(det) < 1e-12f) continue;
           const float id = 1.f / det;
           for (int k = 0; k < 3; k++) tv[k] = lp[k] - T[k];
@@ -634,12 +637,14 @@ def cache_dir():
     return d
 
 
-def build(arch, include=None):
+def build(arch, include=None, *, cull_backfaces=False):
     """The shared library (nvcc -shared, the CUDA runtime static) for architecture arch (sm_XY), cached by source;
     include: XLA's FFI headers (jax.ffi.include_dir()) for the JAX variant with the handler DkSceneRays."""
     from nablaengine import cuda
     nvcc = cuda.nvcc()
     flags = ["-O3", f"-arch={arch}", "-std=c++17", "-shared", "-Xcompiler", "-fPIC", "-cudart", "static"]
+    if cull_backfaces:
+        flags.append("-DDK_CULL_BACKFACES=1")
     flags += os.environ.get("DK_RAYS_FLAGS", "").split()
     text = SOURCE if include is None else SOURCE.replace("#include <math.h>\n", "#include <math.h>\n#include <climits>\n") + FFI_SOURCE
     if include is not None:

@@ -48,16 +48,18 @@ def cell_tops(terrain, pk):
     return out
 
 
-def _lib(arch):
-    if arch not in _LIB:
-        lib = ctypes.cdll.LoadLibrary(str(raycore.build(arch)))
+def _lib(arch, cull_backfaces=False):
+    key = (arch, cull_backfaces)
+    if key not in _LIB:
+        lib = ctypes.cdll.LoadLibrary(str(raycore.build(arch, cull_backfaces=cull_backfaces)))
         vp = ctypes.c_void_p
         f = ctypes.c_float
         lib.dk_scene_rays.argtypes = [vp, vp, ctypes.c_int, ctypes.c_int, vp, vp, vp, vp, f, f, f, f, vp, vp, vp]
+        lib.dk_scene_rays_pw.argtypes = [*lib.dk_scene_rays.argtypes, ctypes.c_int]
         assert lib.dk_scene_size() == ctypes.sizeof(_Scene), "Scene layout mismatch"
         lib.dk_rays_stats.argtypes = [ctypes.c_void_p, ctypes.c_int]
-        _LIB[arch] = lib
-    return _LIB[arch]
+        _LIB[key] = lib
+    return _LIB[key]
 
 
 class SceneRays:
@@ -67,11 +69,11 @@ class SceneRays:
     w.r.t. pos, rot, off, dir, xpos, xquat, objects (raygrad; the forward outputs are the same as grad="none")."""
 
     def __init__(self, device="cuda", terrain=None, cell=1.0, floor_z=None, robot=None, nbody=0, exclude_body=-1,
-                 *, _uploaded=None):
+                 *, cull_backfaces=False, _uploaded=None):
         import torch
         self.torch, self.device = torch, torch.device(device)
         cc = torch.cuda.get_device_capability(self.device)
-        self.lib = _lib(f"sm_{cc[0]}{cc[1]}")
+        self.lib = _lib(f"sm_{cc[0]}{cc[1]}", cull_backfaces)
         def t(x, dt):
             return torch.as_tensor(np.ascontiguousarray(x), dtype=dt, device=self.device)
         self._keep = []
@@ -174,6 +176,17 @@ class SceneRays:
 
     def cast(self, pos, rot, off, dirs, max_distance=10.0, xpos=None, xquat=None, objects=None, normals=False,
              grad="none", min_cos=raygrad.MIN_COS, impl="fused"):
+        """Cast a shared (N,3) pattern, or per-world (B,N,3) patterns with grad="none"."""
+        pinhole = off is None
+        if pinhole:
+            if grad != "none":
+                raise ValueError("For differentiable rays pass explicit offsets")
+            off = self.torch.zeros_like(dirs)
+        per_world = off.ndim == 3
+        if off.shape != dirs.shape or off.ndim not in (2, 3) or off.shape[-1] != 3:
+            raise ValueError("Expected matching offsets and directions of shape (N,3) or (B,N,3)")
+        if per_world and (off.shape[0] != pos.shape[0] or grad != "none"):
+            raise ValueError("Per-world rays need the pose batch size and grad='none'")
         if grad == "first_order":
             torch = self.torch
             B = pos.shape[0]
@@ -189,7 +202,7 @@ class SceneRays:
         if grad != "none":
             raise ValueError(f"grad {grad!r}: 'none' or 'first_order'")
         torch = self.torch
-        B, N = pos.shape[0], off.shape[0]
+        B, N = pos.shape[0], off.shape[-2]
         def f(x):
             return x.to(self.device, torch.float32).contiguous()
         pos, rot, off, dirs = f(pos), f(rot).reshape(B, 9), f(off), f(dirs)
@@ -216,13 +229,15 @@ class SceneRays:
         st = torch.cuda.current_stream(self.device).cuda_stream
         # No device-to-host reductions during graph capture. The enclosing
         # sphere and per-mesh ray test still apply without the frustum test.
-        capture = s.nmesh and torch.cuda.is_current_stream_capturing()
+        capture = per_world or (s.nmesh and torch.cuda.is_current_stream_capturing())
         cone = self._cone(dirs) if s.nmesh and not capture else (-1., 0.)
-        radius = 1e10 if capture else (float(off.norm(dim=1).max()) if N and s.nmesh else 0.)
-        rc = self.lib.dk_scene_rays(st, ctypes.byref(s), B, N, pos.data_ptr(), rot.data_ptr(), off.data_ptr(),
+        radius = 0.
+        if not pinhole and N and s.nmesh:
+            radius = 1e10 if capture else float(off.norm(dim=1).max())
+        rc = self.lib.dk_scene_rays_pw(st, ctypes.byref(s), B, N, pos.data_ptr(), rot.data_ptr(), off.data_ptr(),
                                     dirs.data_ptr(), float(max_distance), cone[0], cone[1],
                                     radius, dist.data_ptr(),
-                                    gid.data_ptr(), nrm.data_ptr() if normals else None)
+                                    gid.data_ptr(), nrm.data_ptr() if normals else None, int(per_world))
         if rc:
             raise RuntimeError(f"dk_scene_rays failed ({rc})")
         return (dist, gid, nrm) if normals else (dist, gid)

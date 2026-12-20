@@ -198,3 +198,10 @@ slot, 4 for robot mesh, 5 for another static shape, 6 for BodyScene. The low
 24 bits index the corresponding group, except that group 5 uses the full terrain
 element index and group 6 the MJCF geom ID. Misses are -1. Warm up extended
 calls before graph capture. Keep the supplied objects and scene resources alive.
+
+For randomized camera intrinsics, pass matching offsets and directions of
+shape `(B, N, 3)` to Torch `SceneRays.cast`. Each world then uses its own
+pattern. Pass `off=None` for pinhole rays with zero offsets. These paths are forward-only. Shared `(N, 3)` patterns still support
+first-order differentiation. For MJWarp-style cameras mounted inside visual
+meshes, `SceneRays(..., cull_backfaces=True)` skips exit triangles during
+robot BVH traversal. The default remains two-sided.

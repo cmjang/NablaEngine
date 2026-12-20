@@ -67,6 +67,13 @@ def camera(scene, origin, name):
     sensor = SceneRays(terrain=scene, cell=.25)
     result = sensor.cast(*args, normals=True)
     compare(name, result, ref, ids)
+    # Independent camera intrinsics. Sharing world zero's pattern would
+    # silently reverse every pixel in world one.
+    pos, rot, off_t, dir_t = args
+    both = sensor.cast(pos.repeat(2, 1), rot.repeat(2, 1, 1), off_t.repeat(2, 1, 1),
+                       torch.stack([dir_t, dir_t.flip(0)]), normals=True)
+    for paired, single in zip(both, result):
+        torch.testing.assert_close(paired, torch.cat([single, single.flip(1)]), atol=0, rtol=0)
     depth = cam.depth(result[0].cpu().numpy()[:, :len(dirs)], dirs)
     np.testing.assert_allclose(depth, cam.depth(ref[:, :len(dirs), 0], dirs), atol=5e-4)
     rows = []
@@ -199,6 +206,11 @@ def occlusion(xml):
     err = np.abs(dist[0].cpu().numpy()-ref[:, 0])
     print("self-occlusion", len(err), (ids >= 0).sum(), "max/mean", err.max(), err.mean())
     assert err.max() < .0005
+    front = SceneRays(robot=meshes, nbody=m.nbody, exclude_body=torso, cull_backfaces=True)
+    facing = front.cast(*args, **poses)[0]
+    pinhole = front.cast(args[0], args[1], None, args[3][None], **poses)[0]
+    torch.testing.assert_close(facing, pinhole, rtol=0, atol=0)
+    assert (facing - dist).abs().max() < .0005
     if ffi._STATE:
         ffi.set_terrain([t.Terrain()], world_terrain_id=torch.zeros(1, device="cuda", dtype=torch.int32))
         for obj in (None, gpu([[t.box_object(origin+[2, 0, 0], np.eye(3), [.1, 2, 2])]])):
