@@ -2946,12 +2946,13 @@ __device__ __forceinline__ void substep(S& s, const float* ctrl, int iterations,
 // substep_post).
 // substep_post runs on SimNT<SPLIT_NCON, SPLIT_NEFC> in shared memory when the world's contacts and rows fit (corpora:
 // at most 31 contacts and 122 rows), else on a full-capacity SimN in Hand (global memory, the same code).
-// Beyond 64 contacts (tabletop scenes: some 90 contacts at rest), the full capacity (SimN of 17 KB at 128 contacts).
+// Wide models keep this compact even with large worst-case capacities; overflow uses Hand::big.
+// Preserve the legacy <=64-DOF defaults. DK_SPLIT_NCON / DK_SPLIT_NEFC override these at source generation.
 #ifndef SPLIT_NCON
-#define SPLIT_NCON (MAXCON > 64 ? MAXCON : MAXCON < 32 ? MAXCON : 32)  // k_post's shared-memory capacity: contacts
+#define SPLIT_NCON (NV <= 64 && MAXCON > 64 ? MAXCON : MAXCON < 32 ? MAXCON : 32)  // k_post's shared-memory capacity: contacts
 #endif
 #ifndef SPLIT_NEFC
-#define SPLIT_NEFC (MAXCON > 64 ? NEFC : NEFC < 128 ? NEFC : 128)  // and constraint rows
+#define SPLIT_NEFC (NV <= 64 && MAXCON > 64 ? NEFC : NEFC < 128 ? NEFC : 128)  // and constraint rows
 #endif
 template <int NC, int NR>
 struct SimNT {  // substep_post: Newton, implicitfast; capacity NC contacts, NR rows. Members whose lifetimes do not

@@ -26,6 +26,7 @@ def check_model(m):
     (an AssertionError) with the codes; the asserts below are the same conditions. A jointless (welded) body has
     body_jntadr -1 (which would index the last joint): body_jntnum is checked first."""
     from nablaengine.model import capability
+    assert m.nbody <= 64, "kinematics outputs support at most 64 bodies"
     capability.require(m, None, None, "kinematics", "kinematics outputs")
     assert m.nbody <= 64 and m.nmocap == 0
     assert not np.any(m.body_pos[0]) and np.array_equal(m.body_quat[0], [1.0, 0.0, 0.0, 0.0]) and m.body_mass[0] == 0

@@ -86,6 +86,8 @@ knobs. There are two kinds of `DK_*` knobs:
 | `DK_NV128_MCHOL` | `loop` | M factor beyond 64 dofs: `loop`, `straight`, `dense` | rounding |
 | `DK_NV128_HCHOL` | `auto` | Newton Hessian factor beyond 64 dofs: `auto`, `sparse`, `dense` | rounding |
 | `DK_NV128_REUSE` | `0` | `1`: reuse the Hessian factor when no row changed zone (beyond 64 dofs) | rounding |
+| `DK_NV128_LEVEL` | `auto` | `auto`: beyond 64 dofs, factor and solve by levels of the kinematic tree where every contact pair is on the static pattern and the tree fits (`forest_engine.level_tree`; G1 with five-finger hands: 21 levels instead of 83 pivots), else one dof at a time; `0`: always one dof at a time | rounding |
+| `DK_NV128_ADJ_WARPS` | `auto` | the adjoint's warps per world beyond 64 dofs: `auto` is 2 with the level-scheduled solves, else 1; `1`, `2` | none |
 | `DK_NV128_DCHOL` | `blk` | dense factor form beyond 64 dofs: `blk`, `crout` | no |
 | `DK_NV128_DCHOL_W` | `8` (<= 72 dofs), else `12` | block width (1-32) of the `blk` factor | no |
 | `DK_NV128_PRE_WPSM`, `DK_NV128_POST_WPSM` | `0` | cap on resident worlds per SM of `k_pre` / `k_post` beyond 64 dofs | no |
@@ -129,7 +131,7 @@ curve; `"bam"` changes the step signature (state `act`) and every result. For ve
 | `DK_SPLIT` | `1` | forward: split `k_pre` / `k_post` (1) or fused `k_substep` (0) | no |
 | `DK_SPLIT_ORDER`, `SPLIT_NBUCKET`, `SPLIT_ROW_SHIFT` | `1`, `64`, `1` | `k_post` dispatch by row count | no |
 | `SPLIT_PRE_MINB`, `SPLIT_POST_MINB`, `SPLIT_POST_MAXNREG` | `12`, `12`, undefined | forward register caps | no at the defaults and 16 / 128 |
-| `SPLIT_NCON`, `SPLIT_NEFC`, `DK_SPLIT_ALL_BIG` | `min(MAXCON, 32)`, `min(NEFC, 128)`, undefined | `k_post` shared-memory capacity; debug: all worlds in global memory | no |
+| `SPLIT_NCON`, `SPLIT_NEFC`, `DK_SPLIT_ALL_BIG` | `min(MAXCON, 32)`, `min(NEFC, 128)` (beyond 64 dofs: 128 plus the frictionloss rows, rounded down to 32), undefined | `k_post` shared-memory capacity; debug: all worlds in global memory. Set through `DK_SPLIT_NCON` / `DK_SPLIT_NEFC`, both together: a world beyond either one spills. The same bits, but the larger state costs the worlds that would have fit (RTX 3090, 4096 worlds, 48 / 256: 72.0 -> 65.2 ms with 41 contacts and 242 rows at 96 dofs, 38.2 -> 40.2 ms with one grasped object at 89) | no |
 | `DK_UNIFORM`, `DK_JTF_GATHER`, `DK_JV_VEC`, `DK_HESS_DOFPAR`, `DK_GRAD_COST` | `1` | optimization toggles | no |
 | `NEWTON_REUSE` | on for 33-35 dofs | reuse the Cholesky factor when no row changed zone | rounding |
 | `CHOL_BCAST`, `CHOL_COMPACT`, `CHOL_INLINE` | model / architecture dependent | Cholesky variant and inlining | rounding |

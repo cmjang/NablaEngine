@@ -323,7 +323,7 @@ def build(arch, model_dir=None, model=None, foot_pairs=None, set_current=True, t
                 compact_grid=terrain is not None,
                 terrain_geoms=tgeoms if terrain is not None else None,
                 com_words=(((g1_step.com_words(m) if E.forest else 3) + (terrain.com_words() - 3 if terrain is not None else 0))
-                           + params.width(m.nv)),
+                           + params.width(m.nv) + (2 + 3 * int(m.ntree) + int(m.nq) + int(m.nv) if sleeping == "persistent" else 0)),
                 params=params.key() if params else None, param_words=params.width(m.nv) if params else 0,
                 obj_vel_words=terrain.velocity_words() if terrain is not None else 0,
                 obj_mat_words=terrain.material_words() if terrain is not None else 0,
@@ -335,7 +335,9 @@ def build(arch, model_dir=None, model=None, foot_pairs=None, set_current=True, t
                 forest_tree_chol_mode=os.environ.get("DK_FOREST_TREE_CHOL") or "0",
                 con_words=jax_ffi.con_words(m, contact_forces), contact_forces=jax_ffi.contact_info(m, cspec),
                 contact_surrogate=bool(contact_surrogate), contact_grad=bool(contact_grad), noslip_pairs=list(nsp) if nsp is not None else None,
-                sleeping=bool(sleeping), sleep_tol=float(sleep_tol), islands=bool(islands),
+                sleeping=sleeping, sleep_tol=float(sleep_tol), islands=bool(islands),
+                sleep_state_words=(2 + 3 * int(m.ntree) + int(m.nq) + int(m.nv) if sleeping == "persistent" else 0),
+                ntree=int(m.ntree) if E.forest else 0,
                 capacity_diag=bool(capacity_diag), info_words=6 if capacity_diag else 4,
                 consts_sha256=hashlib.sha256(consts.tobytes()).hexdigest(), rec_words=rec,
                 nq=m.nq, nv=m.nv, nu=m.nu, nbody=m.nbody,
@@ -482,7 +484,7 @@ def _load(torch, dev, artifact, model_dir, model, foot_pairs, terrain=None, com_
                            f"run `python -m nablaengine.torch_ffi build` where they are installed, or set "
                            f"DK_TORCH_ARTIFACT ({e})", RuntimeError) from e
     meta = json.loads(js.read_text())
-    if (sleeping and (not meta.get("sleeping") or float(sleep_tol) != meta["sleep_tol"])) or (islands and not meta.get("islands")):
+    if (sleeping and (meta.get("sleeping") != sleeping or float(sleep_tol) != meta["sleep_tol"])) or (islands and not meta.get("islands")):
         raise ValueError("requested tree schedule does not match the artifact")
     consts = np.ascontiguousarray(np.load(js.parent / meta["consts"]), np.float32)
     if hashlib.sha256(consts.tobytes()).hexdigest() != meta["consts_sha256"]:
@@ -820,6 +822,29 @@ def _sur(cone_mu, impulse_clip):
     return mu, (0.0 if clip == math.inf else clip)
 
 
+def sleep_state(com, *, reset=False, min_awake=10):
+    """Views of persistent state in com; reset before an independent rollout.
+
+    com is mutable in persistent forward calls. Keep one buffer per rollout;
+    do not share it across concurrent streams. Backward only reads its physics
+    parameters and the taped mask, so later state updates do not change replay.
+    """
+    if not _STATE or _STATE["info"].get("sleeping") != "persistent":
+        raise ValueError('build with sleeping="persistent" first')
+    if not isinstance(min_awake, int) or not 1 <= min_awake <= 1000000:
+        raise ValueError("min_awake must be an integer in 1..1000000")
+    import torch
+    meta = _STATE["info"]
+    _check("com", com, (com.shape[0], meta["com_words"]), _device_index(com.device))
+    state = com[:, -meta["sleep_state_words"]:]
+    if reset:
+        state.zero_()
+        state[:, 0] = min_awake
+    n = meta["ntree"]
+    return dict(counter=state[:, 2:2+n], island_bits=state[:, 2+n:2+3*n].view(torch.int32),
+                min_awake=state[:, 0])
+
+
 def _com_words():
     return int(_STATE["info"].get("com_words", 3)) if _STATE else 3
 
@@ -1148,7 +1173,10 @@ def _ops():
     import torch
     if not torch.compiler.is_compiling():
         return _IMPL
-    return _custom_ops()
+    ops = _custom_ops()
+    if _STATE["info"].get("sleeping") == "persistent":
+        return dict(ops, forward=ops["forward_persistent"])
+    return ops
 
 
 def _custom_ops():
@@ -1176,6 +1204,16 @@ def _custom_ops():
         if act is not None:
             out.append(act.new_empty(act.shape))
         return out
+
+    forward_fake = _
+
+    @torch.library.custom_op("nablaengine::forward_persistent", mutates_args=("com",))
+    def forward_persistent_op(qpos: Tensor, qvel: Tensor, warm: Tensor, ctrl: Tensor, friction: Tensor, com: Tensor,
+                             iterations: int, substeps: int, tape: bool, kinematics: bool,
+                             act: Optional[Tensor] = None) -> List[Tensor]:
+        return _forward_impl(qpos, qvel, warm, ctrl, friction, com, iterations, substeps, tape, kinematics, act)
+
+    forward_persistent_op.register_fake(forward_fake)
 
     @torch.library.custom_op("nablaengine::backward", mutates_args=())
     def backward_op(tape: Tensor, friction: Tensor, com: Tensor, g_qpos: Tensor, g_qvel: Tensor,
@@ -1220,7 +1258,7 @@ def _custom_ops():
         B = qpos.shape[0]
         return [qpos.new_empty((B, nq)), qpos.new_empty((B, nv))]
 
-    _OPS.update(forward=forward_op, backward=backward_op, kinematics=kinematics_op,
+    _OPS.update(forward_persistent=forward_persistent_op, forward=forward_op, backward=backward_op, kinematics=kinematics_op,
                 kinematics_backward=kinematics_backward_op)
     return _OPS
 
@@ -1331,7 +1369,8 @@ def _make_step_fn():
                     grad_decay, kin, sur=(0.0, 0.0), con=False):
             r = _ops()["forward"](qpos, qvel, warm, ctrl, friction, com, iterations, substeps, True, kin)
             q1, v1, w1, info, tp = r[:5]
-            ctx.save_for_backward(tp, friction, com, ctrl, q1, v1)
+            saved_com = com.clone() if _STATE["info"].get("sleeping") == "persistent" else com
+            ctx.save_for_backward(tp, friction, saved_com, ctrl, q1, v1)
             ctx.opts = (substeps, clamp_kv, normal, clamp_soft, grad_decay, kin, sur, con)
             ctx.mark_non_differentiable(w1)
             return (q1, v1, w1) + tuple(r[5:]) + ((_last_con(qpos, substeps).clone(),) if con else ())
@@ -1360,13 +1399,14 @@ def _make_step_fn():
             gcom, gfr, nu = None, None, ctrl.shape[-1] * (substeps if ctrl.ndim == 3 else 1)
             npw, nov = int(_STATE["info"].get("param_words", 0)), int(_STATE["info"].get("obj_vel_words", 0))
             nov += int(_STATE["info"].get("obj_mat_words", 0))
+            physical_end = com.shape[1] - int(_STATE["info"].get("sleep_state_words", 0))
             if npw or nov:
                 gcom = torch.zeros_like(com)
             if npw:
-                gcom[:, com.shape[1] - npw:] = gu[:, nu:nu + npw]
+                gcom[:, physical_end - npw:physical_end] = gu[:, nu:nu + npw]
                 gfr = gu[:, nu + npw].contiguous()
             if nov:
-                gcom[:, com.shape[1] - npw - nov:com.shape[1] - npw] = gu[:, gu.shape[1] - nov:]
+                gcom[:, physical_end - npw - nov:physical_end - npw] = gu[:, gu.shape[1] - nov:]
             gu = gu[:, :nu].view_as(ctrl)
             return gq, gv, None, gu, gfr, gcom, None, None, None, None, None, None, None, None, None
 

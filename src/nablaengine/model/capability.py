@@ -348,7 +348,9 @@ def check(m, foot_pairs=None, com_body=COM_BODY, scope="engine"):
              nplugin=int(m.nplugin)), ("forward", "kinematics"))
 
     gen = types <= FORWARD_TYPES and not bad7 and nb > 1
-    kdof = step.max_support(m) if m.npair and gen else 0
+    # The legacy support masks are signed int64; body indices above 62
+    # cannot be represented. H1 already rejects these models for this engine.
+    kdof = step.max_support(m) if m.npair and gen and nb <= 63 else 0
     maxcon = step.maxcon(m)
     npset = len(step.pair_param_sets(m)[0])
     add("H26a", len(cg) <= 255 and npset <= 255 and kdof <= 32 and maxcon <= 64 and m.npair < 65536, "error",

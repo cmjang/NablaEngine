@@ -288,7 +288,7 @@ def model_pairs(m, include_filter=True):
 
 def constraint_cliques(m, t):
     """Dof sets that are always coupled by constraint rows: joint equalities (the two joints' dofs), connect
-    equalities (chain xor chain of the two bodies), fixed tendons (their joints' dofs). Returns [(name, mask)]."""
+    equalities (chain xor chain of the two bodies), tendon equalities (both tendons' joints), fixed tendons (their joints' dofs). Returns [(name, mask)]."""
     import mujoco
     out = []
     for e in range(int(m.neq)):
@@ -302,6 +302,12 @@ def constraint_cliques(m, t):
             if int(m.eq_objtype[e]) == int(mujoco.mjtObj.mjOBJ_SITE):
                 o1, o2 = int(m.site_bodyid[o1]), int(m.site_bodyid[o2])
             s = t.chain[o1] ^ t.chain[max(o2, 0)]
+        elif ty == int(mujoco.mjtEq.mjEQ_TENDON):  # one row on both tendons' joints
+            s = 0
+            for k in (o1, o2):
+                for w in range(int(m.tendon_adr[k]), int(m.tendon_adr[k]) + int(m.tendon_num[k])) if k >= 0 else ():
+                    if int(m.wrap_type[w]) == int(mujoco.mjtWrap.mjWRAP_JOINT):
+                        s |= 1 << int(m.jnt_dofadr[int(m.wrap_objid[w])])
         else:
             continue
         out.append((f"eq{e}", s))

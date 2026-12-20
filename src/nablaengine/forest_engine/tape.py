@@ -64,6 +64,8 @@ def _table(m, max_contacts=None, max_rows=None, motor=False, terrain=False, slee
     assert nv <= 128 and m.npair < 65536 and nc <= 255 and step.nefc(nc, m, max_rows) < 1024 and (nlim < 64 or nv > 64), \
         "field widths (pair 16 bits, ncon 8, nefc 10, nlim 6 bits)"
     fields = _FIELDS
+    if sleeping == "persistent":
+        fields = fields[:4] + (("sleep_zero", "OFF_SLEEP_ZERO", 2),) + fields[4:]
     if step.clamp_implicit()[0] != 2:
         fields = tuple(f for f in fields if f[0] != "kvw")
     if not motor:
@@ -173,6 +175,9 @@ def decode(arr, m, max_contacts=None, max_rows=None, motor=False, terrain=False,
     if sleeping:
         mask = u[..., sl("reserved")][..., -2:].astype(np.uint64)
         out["awake_mask"] = mask[..., 0] | (mask[..., 1] << np.uint64(32))
+    if sleeping == "persistent":
+        mask = u[..., sl("sleep_zero")].astype(np.uint64)
+        out["zero_velocity_mask"] = mask[..., 0] | (mask[..., 1] << np.uint64(32))
     cw = u[..., sl("clamp")].astype(np.uint64)
     out["clamp"] = sum(cw[..., k] << np.uint64(32 * k) for k in range(cw.shape[-1]))
     out["clamp_dof"] = ((cw[..., :, None] >> np.arange(32, dtype=np.uint64)) & np.uint64(1)).astype(bool).reshape(

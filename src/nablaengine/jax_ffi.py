@@ -1103,6 +1103,10 @@ def library_sources(m, foot_pairs, forward_unit=False, target=None, terrain=None
         kw.update(sleeping=sleeping, sleep_tol=sleep_tol, islands=islands)
     engine = adjoint.cuda_source(m, mc_in, ter, **kw)
     pw_off = (g1_step.com_words(m) if E.forest else 3) + (terrain.com_words() - 3 if terrain is not None else 0)
+    if sleeping == "persistent":
+        from nablaengine.forest_engine.persistent_sleep import words
+        engine = (f"#define SLEEP_OFF {pw_off + params.width(m.nv)}\n"
+                  f"#define SLEEP_STRIDE {pw_off + params.width(m.nv) + words(m)}\n" + engine)
     assert engine.count("#include <cuda_runtime.h>\n") == 1 and engine.count("#include") == 1, \
         "the engine source may only include cuda_runtime.h (it is wrapped in a namespace)"
     engine = engine.replace("#include <cuda_runtime.h>\n", "")
@@ -1133,6 +1137,9 @@ def library_sources(m, foot_pairs, forward_unit=False, target=None, terrain=None
         _cvjp = _load("nablaengine.forest_engine", FOREST, "contact_vjp")
         _cvjp.check(m, cspec, ter, surrogate, bam)
         engine = _cvjp.engine(engine, cspec, m)
+        _nv128 = _load("nablaengine.forest_engine", FOREST, "nv128")
+        if _nv128.needed(m):  # the active limit rows' count is in the record's reserved word
+            engine = _nv128.NLIM_RE.sub("s.nlimw", engine)
         if cspec.foot_split:
             engine = foot_offset.engine_split(engine)
     act_hooks, act_n = None, None
@@ -1161,7 +1168,7 @@ def library_sources(m, foot_pairs, forward_unit=False, target=None, terrain=None
             text = _capd.host(text)
         if sleeping:
             from nablaengine.forest_engine import schedule
-            text = schedule.host(text)
+            text = schedule.host(text, persistent=sleeping == "persistent")
         return text
 
     def unit(v, fwd, pfx):
@@ -1195,6 +1202,9 @@ def library_sources(m, foot_pairs, forward_unit=False, target=None, terrain=None
         if ter is not None and (terrain.z_cull or terrain.terrain_bank or compact_grid):
             from nablaengine.terrain_native import scene_unit
             src = scene_unit(src, terrain, compact_grid=compact_grid)
+        if sleeping == "persistent":
+            from nablaengine.forest_engine.schedule import stride
+            src = stride(src)
         units[f"{pfx}.cu"] = src
         defines[f"{pfx}.cu"] = [f"-DDK_ADJ_CLAMP_KV={v[0]}", f"-DDK_ADJ_NORMAL={v[1]}"]
         if os.environ.get("DK_ADJ_STAGE") and (E.forest or adj_stage(E, m) != adj_stage_default(E)):
@@ -1211,15 +1221,24 @@ def library_sources(m, foot_pairs, forward_unit=False, target=None, terrain=None
             units[u] = act_hooks.adj_unit(units[u])
     defines[f"{fp}.cu"] += cuda.unit_defines("forward", target, defines[f"{fp}.cu"],
                                              forest=E.forest)
+    if sleeping == "persistent":
+        defines[f"{fp}.cu"] += ["-DCV_DEFER=0"]
     if fused:
         defines[f"{fp}.cu"] += ["-DDK_SPLIT=0"]
     if E.forest and latency_mode():
         defines[f"{fp}.cu"] += ["-DDK_PRE2W=1"] + (["-DCV_DEFER=0"] if E.step.has_defer(m) else [])
+    # two warps in k_adjoint: not where warp 0 needs warp 1's poses before its solves (the contact output's cotangents in
+    # lambda, the surrogate's Hessian) nor where the substep loop moves the terrain's objects without a block barrier
+    solo = surrogate or contact_grad or getattr(terrain, "object_velocity", False)
+    if E.forest and not solo and (latency_mode() or (
+            not (sleeping or islands) and _load("nablaengine.forest_engine", FOREST, "nv128").adj_two_warps(m))):
         for u in units:
             units[u] = units[u].replace("k_adjoint<<<nw, 32,", "k_adjoint<<<nw, 64,").replace(
                 "cudaOccupancyMaxActiveBlocksPerMultiprocessor(&n, k_adjoint, 32,",
                 "cudaOccupancyMaxActiveBlocksPerMultiprocessor(&n, k_adjoint, 64,")
             defines[u] = defines.get(u, []) + ["-DDK_ADJ_WARPS=2"]
+            if units[u].count("k_adjoint<<<") != units[u].count("k_adjoint<<<nw, 64,"):
+                raise RuntimeError("DK_ADJ_WARPS=2: a k_adjoint launch without 64 threads (its block barrier would hang)")
     from nablaengine.g1_engine.adjoint import with_adj_bounds
     light = E.forest and cuda.forest_adj_light(m)
     for v in VARIANTS:
@@ -1344,7 +1363,7 @@ def _record_words(tape, m, mc, terrain, max_rows, motor, bam, params, sleeping):
     if motor:
         opts["motor"] = True
     if sleeping:
-        opts["sleeping"] = True
+        opts["sleeping"] = sleeping
     words = tape.rec_words(m, mc, tape.kind(terrain), max_rows, **opts)
     return words + (_bam_tape_words(m) if bam is not None else 0) + _gain_tape_words(m, params)
 
@@ -1598,6 +1617,9 @@ def init(model_dir=None, model=None, foot_pairs=None, terrain=None, com_body=Non
     (capacity_counts(); forest_engine.capacity_diag; docs/api.md "Capacity diagnostics"); the state, tape, contacts
     and gradients bitwise those of the build without it."""
     from nablaengine import _backend
+    if sleeping == "persistent":
+        raise ValueError("persistent sleeping currently requires torch_ffi and its mutable com state")
+
     if _backend.name() == "metal":
         raise ImportError("nablaengine.jax_ffi: JAX is not supported on Apple GPUs; use nablaengine.torch_ffi")
     import jax

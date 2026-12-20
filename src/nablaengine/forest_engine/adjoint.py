@@ -1722,6 +1722,8 @@ def cuda_source(m, max_contacts=None, terrain=None, max_rows=None, params=None, 
     if sleeping or islands:
         from nablaengine.forest_engine import schedule
         src = schedule.engine(src, m, params, sleeping, sleep_tol, islands, bam)
+    if not sleeping:  # (the sleeping schedule edits the serial solves)
+        src = nv128.apply_level(src, m)
     return src
 
 

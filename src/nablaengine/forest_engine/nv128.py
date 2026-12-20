@@ -474,8 +474,23 @@ def _apply(src, hooks):
 def apply(src, m):
     """src (adjoint.cuda_source's text after every other edit, nb64's included) with the edits for more than 64
     dofs; unchanged for at most 64."""
+    # Overrides are embedded in the generated source and therefore in its cache key.
+    import os
+    for name in ("SPLIT_NCON", "SPLIT_NEFC"):
+        value = os.environ.get("DK_" + name)
+        if value is not None:
+            if not value.isdecimal() or int(value) < 1:
+                raise ValueError(f"DK_{name} must be a positive integer")
+            cap = "MAXCON" if name == "SPLIT_NCON" else "NEFC"
+            src = f"#define {name} ({cap} < {int(value)} ? {cap} : {int(value)})\n" + src
     if not needed(m):
         return src
+    if "DK_SPLIT_NEFC" not in os.environ:
+        # step.py's 128 rows are the four of each of its 32 contacts; a frictionloss row per dof comes on top (a G1 with
+        # hands: 77), and a world beyond the capacity runs from global memory. More rows also mean fewer worlds per SM:
+        # rounded down (RTX 3090, 83 dofs, 128 -> 192 rows: k_post 31 -> 23 ms with a grasped object, 7.2 -> 7.6 standing)
+        rows = (128 + int((m.dof_frictionloss > 0).sum())) // 32 * 32
+        src = f"#define SPLIT_NEFC (NEFC < {rows} ? NEFC : {rows})\n" + src
     assert m.nv <= 128, "nv128: at most 128 dofs (four per lane)"
     if len(SUPPORT_RE.findall(src)) != 1:
         raise RuntimeError("nv128: support_mask not found once")
@@ -490,6 +505,7 @@ def apply(src, m):
     if src.count(a) != want:
         raise RuntimeError(f"nv128: rows_jtf's per-dof loops found {src.count(a)} times, expected {want}")
     src = src.replace(a, "  for (int t = 0; t < NDL; t++)  // (nv128)\n    if (lane + 32 * t < NV) ")
+    src = _dof_rows(src, m)
     if "__global__ void k_adjoint(" in src:
         if src.count(TRI_START) != 1:
             raise RuntimeError("nv128: tri_solve_packed (two entries per lane) not found once")
@@ -508,17 +524,56 @@ def apply(src, m):
     if not sparse(m):
         return _copy_swap(src)
     st = storage(m)
-    if st["lh"] and "adj_sur_hessian(" in src:
-        raise ValueError("nv128: the contact surrogate rebuilds H from a dense L_H; this model's records hold L_H on the "
-                         "closure of P_H: build it with DK_NV128_HCHOL=dense")
     src = apply_sparse(src, m, st)
     done = False
-    if hchol() != "dense" and "adj_sur_hessian(" not in src:
+    if hchol() != "dense":
         info = hpattern(m)
         if hsparse(m, src, info):
             src, done = apply_hsparse(src, m, info, st), True
+            if "adj_sur_hessian(" in src:
+                src = sparse_surrogate(src, m, info, st)
     assert done or not st["lh"], "nv128: L_H on the closure without the sparse Newton factor"
     return _copy_swap(src)
+
+
+JTF_SCAN = ("      for (int r = 0; r < s.nefc_dof; r++) {\n        if (s.efc_a[r] != i) continue;\n"
+            "        acc[t] += r < NFLOSS ? f[r] : s.efc_b[r] * f[r];  // frictionloss rows (kind 0) first, then limits (kind 1)\n"
+            "      }\n")
+JTF_SCAN_NEW = ("    {  // (nv128: the dof's frictionloss row by table, so the scan is over the limit rows only; the same sums)\n"
+                "      const int fr = nv128_flr[i];\n      if (fr >= 0) acc[t] += f[fr];\n"
+                "      for (int r = NFLOSS; r < s.nefc_dof; r++) {\n        if (s.efc_a[r] != i) continue;\n"
+                "        acc[t] += s.efc_b[r] * f[r];\n      }\n    }\n")
+HDIAG = "#if DK_HESS_DOFPAR\n  if (NFLOSS == 0) {  // limit rows only: one per dof, distinct diagonal entries, each added by its row's lane\n"
+HDIAG_NEW = """#if DK_HESS_DOFPAR
+  if (NFLOSS > 0) {  // (nv128: a kind has one row per dof, so each kind's rows are added by their own lanes; the same bits)
+    __syncwarp();    // (after the copy)
+    for (int r = lane; r < NFLOSS; r += 32) {
+      float ds, dd, c;
+      row_eval(s, r, s.efc_jar[r], &ds, &dd, &c);
+      s.L[TRI(s.efc_a[r], s.efc_a[r])] += dd;
+    }
+    __syncwarp();
+    for (int r = NFLOSS + lane; r < ndof; r += 32) {
+      float ds, dd, c;
+      row_eval(s, r, s.efc_jar[r], &ds, &dd, &c);
+      s.L[TRI(s.efc_a[r], s.efc_a[r])] += dd;
+    }
+  } else
+  if (NFLOSS == 0) {  // limit rows only: one per dof, distinct diagonal entries, each added by its row's lane
+"""
+
+
+def _dof_rows(src, m):
+    """The dof rows of a model with frictionloss: J' f and the Hessian's diagonal without a scan over every dof's
+    frictionloss row (they are the first NFLOSS rows, in dof order, always present). The same bits."""
+    rows = [i for i in range(m.nv) if m.dof_frictionloss[i] > 0]
+    if not rows:
+        return src
+    src = _apply(src, ((JTF_SCAN, JTF_SCAN_NEW, 1), (HDIAG, HDIAG_NEW, 1)))
+    at = "template <class S>\n__device__ void rows_jtf(S& s, const float* f, float* out, int lane) {\n"
+    src = _apply(src, ((at, 'static_assert(NEFC >= NFLOSS, "max_rows: fewer rows than the model has frictionloss dofs");\n' + at, 1),))
+    tab = ", ".join(str(rows.index(i) if i in rows else -1) for i in range(m.nv))
+    return _apply(src, ((at, f"__device__ const short nv128_flr[NV] = {{{tab}}};  // (nv128) dof -> its frictionloss row\n" + at, 1),))
 
 
 def _tri(i, j):
@@ -813,7 +868,9 @@ def apply_lq(src, m, st):
     if src.count("struct Sim {\n") != 1:
         raise RuntimeError("nv128: struct Sim not found once")
     src = src.replace("struct Sim {\n", s5_header(m, st) + "struct Sim {\n")
-    src = _apply(src, S5_LQ)
+    # actuator_gains (applied before) appends the clamped ctrl to the record: L_Q's block then ends at OFF_UACT
+    end = "OFF_UACT - OFF_LQ" if "OFF_UACT - OFF_LQ" in src else "REC_WORDS - OFF_LQ"
+    src = _apply(src, tuple(tuple(x.replace("REC_WORDS - OFF_LQ", end) if isinstance(x, str) else x for x in h) for h in S5_LQ))
     if "__global__ void k_adjoint(" in src:
         src = _apply(src, S5_LQ_ADJ)
         if src.count(S5_LH_LOAD) < 1:
@@ -1052,13 +1109,10 @@ def hchol():
 
 def hsparse(m, src=None, info=None):
     """the sparse Newton factor's sparse Newton factor applies: the tree factor on (sparse(m)), $DK_NV128_HCHOL sparse, or auto and no contact
-    pair off P_H, the pyramidal cone (the elliptic cone's Hessian blocks are not hp_lowrank's C), no contact surrogate
-    in the text (its H_mu rebuilds H = L L' from a dense L_H), the elimination tree at most 64 deep and its rows within
+    pair off P_H, the pyramidal cone (the elliptic cone's Hessian blocks are not hp_lowrank's C), the elimination tree at most 64 deep and its rows within
     HREG_BUDGET registers (S1 / S2: P_H is 70-77 % of dense, the tree 72-81 deep: the dense factor stays)."""
     import mujoco
     if not sparse(m) or hchol() == "dense" or int(m.opt.cone) != int(mujoco.mjtCone.mjCONE_PYRAMIDAL):
-        return False
-    if src is not None and "adj_sur_hessian(" in src:
         return False
     info = info or hpattern(m)
     if hchol() == "auto" and info["npair_dyn"]:
@@ -1942,3 +1996,151 @@ def s5_header(m, st):
               "};",
               "__device__ __forceinline__ float* LRAW(HL& h) { return h.v; }"]
     return "\n".join(o) + "\n"
+
+
+def level_mode():
+    """$DK_NV128_LEVEL at source generation: auto (default: the factorizations, solves and M v by tree levels, level_tree,
+    for the pattern storage's models whose tree it places) or 0 (one dof at a time, as before)."""
+    import os
+    raw = os.environ.get("DK_NV128_LEVEL", "") or "auto"
+    if raw not in ("auto", "0"):
+        raise ValueError(f"DK_NV128_LEVEL={raw!r}: auto or 0")
+    return raw == "auto"
+
+
+def level_plans(m, info=None):
+    """(the level schedule on P_H's elimination tree, the one on M's tree: the same object when the trees are the same,
+    None when level_tree does not place it), both by dof; (None, None) without level code."""
+    if not (needed(m) and level_mode() and lh_compact(m)):
+        return None, None
+    from nablaengine.forest_engine import level_tree
+    info = info or hpattern(m)
+    perm, kpar = info["perm"], info["kpar"]
+    hpar = [-1] * m.nv
+    for r, d in enumerate(perm):
+        hpar[d] = perm[kpar[r]] if kpar[r] >= 0 else -1
+    par = [int(p) for p in m.dof_parentid]
+    H = level_tree.plan(hpar)
+    return (H, H if par == hpar else level_tree.plan(par)) if H else (None, None)
+
+
+def adj_two_warps(m):
+    """$DK_NV128_ADJ_WARPS: the adjoint on two warps per world (warp 1 the poses, adjoint.py DK_ADJ_WARPS; the same bits).
+    auto (default): with the level-scheduled solves, where a world waits on its solves and the shared memory, not the
+    warps, bounds the worlds per SM (RTX 3090, G1 with hands, 4096 worlds: k_adjoint 8.2 -> 6.9 ms at 83 dofs, 5.4 -> 4.8 at
+    67); 1 or 2 force it for models of more than 64 dofs. Not with tendons or general actuators (spatial.py), the sleeping /
+    island schedules, the contact surrogate (its adj_sur_hessian reads, inside adj_solves, what warp 1 is still writing: NaN
+    gradients with cone_mu > 0), contact_grad or moving terrain objects (jax_ffi), nor in a debug / profile build."""
+    import os
+    raw = os.environ.get("DK_NV128_ADJ_WARPS", "") or "auto"
+    if raw not in ("auto", "1", "2"):
+        raise ValueError(f"DK_NV128_ADJ_WARPS={raw!r}: auto, 1 or 2")
+    from nablaengine.forest_engine import tendon
+    if not needed(m) or raw == "1" or m.ntendon or tendon.spatial_build(m):
+        return False
+    return raw == "2" or level_plans(m)[0] is not None
+
+
+LEVEL_FILL = """// M on the closure of P_H behind the packed triangle (Hand): what k_post's copies L = M and M v read
+#define NVL_MC ((NTRI + 31) / 32 * 32)
+__device__ __noinline__ void nvl_fill(float* M, int lane) {
+#pragma unroll 4
+  for (int e = lane; e < NNZ_LH; e += 32) M[NVL_MC + e] = M[nvc_tri[e]];
+  __syncwarp();
+}
+"""
+
+
+def apply_level(src, m):
+    """src (adjoint.cuda_source's text after apply, without the sleeping schedule, which edits the serial solves)
+    with the level-scheduled code (level_tree) at the call sites of the pattern storage's builds: the Newton factor, its
+    re-use, M + h kv, k_pre's M, M v, and the adjoint's solves with L_Q and L_H. The storage, the record and the rest of
+    the code stay; the results differ from the serial code's in rounding (the sums' order)."""
+    H, Q = level_plans(m)
+    if H is None:
+        return src
+    from nablaengine.forest_engine import level_tree
+    info, st = hpattern(m), storage(m)
+    G = level_tree.gen(H, "nvl")
+    par = [int(p) for p in m.dof_parentid]
+    T, K = tree(par), st["cl"]
+    start = [0] * m.nv
+    for r, d in enumerate(info["perm"]):
+        start[d] = K["cbase"][r]
+    dev = (level_tree.COMMON + G.tables() + G.row_table("nvl_rh", start) + G.chol() + G.solve() + G.mv() + LEVEL_FILL)
+    sim = "struct Sim {\n"
+    size = "M[NVL_MC + (NNZ_LH + 31) / 32 * 32]"
+    edits = [(sim, dev + sim, 1),
+             ("struct Hand {\n  float M[NTRI],", f"struct Hand {{\n  float {size},", 1),
+             ("  float M[NTRI];  // mass matrix", f"  float {size};  // mass matrix", 1),
+             # (with fill P_H's tree is deeper than M's, the closure longer: there the serial factor on M's tree is faster)
+             ("  chol_solve_tree_m(s.M, LRAW(s.L), s.qacc0, lane);", "  nvl_fill(s.M, lane);\n" +
+              ("  nvl_chol<false>(s.M + NVL_MC, nullptr, s.qacc0, nvl_rh, lane);" if Q is H else
+               "  chol_solve_tree_m(s.M, LRAW(s.L), s.qacc0, lane);"), 1),
+             ("chol_resolve_hp(s.L.v, s.p, lane);", "nvl_solve(s.L.v, s.p, nvl_rh, lane);", 1),
+             ("chol_solve_hp(s.L.v, s.L.v, s.p, lane);", "nvl_chol<true>(s.L.v, s.L.v, s.p, nvl_rh, lane);", 1),
+             ("s.M[nvc_tri[q0 + 32 * u + lane]]", "s.M[NVL_MC + q0 + 32 * u + lane]", 2),
+             ("  matvec(s.M, s.qacc, s.Ma, lane);\n", "  nvl_mv(s.M + NVL_MC, s.qacc, s.Ma, nvl_rh, lane);\n", None),
+             ("  matvec(s.M, s.p, s.Mp, lane);\n", "  nvl_mv(s.M + NVL_MC, s.p, s.Mp, nvl_rh, lane);\n", 1)]
+    # L_Q = R is read in M's order (the record's): only an elimination order that keeps it gives that R
+    above = [set() for _ in range(m.nv)]
+    for d in range(m.nv):
+        j = H["par"][d]
+        while j >= 0:
+            above[d].add(j)
+            j = H["par"][j]
+    if all(a in above[d] for d in range(m.nv) for a in T["anc"][d]):
+        edits.append(("chol_solve_tree_c(s.L.v, s.L.v, s.tmp, lane);", "nvl_chol<true>(s.L.v, s.L.v, s.tmp, nvl_rh, lane);", 1))
+    if "__global__ void k_adjoint(" in src:
+        edits.append(("  hp_solve_packed(s.L, s.lam, lane);", "  nvl_solve(s.L, s.lam, nvl_rh, lane);", None))
+        if Q is not None:
+            q = "nvl" if Q is H else "nvlq"
+            G = level_tree.gen(Q, q)
+            extra = ("" if Q is H else G.tables() + G.solve()) + G.row_table("nvl_rq", st["tl"]["tbase"])
+            edits[0] = (sim, dev + extra + sim, 1)
+            edits.append(("  tree_solve_packed(s.L, s.y, lane);", f"  {q}_solve(s.L, s.y, nvl_rq, lane);", None))
+    for a, b, n in edits:
+        if src.count(a) != n and not (n is None and a in src):
+            raise RuntimeError(f"nv128 level: {a[:60]!r} found {src.count(a)} times, expected {n or '1 or more'}")
+        src = src.replace(a, b)
+    return src
+
+
+def sparse_surrogate(src, m, info, st):
+    """Rebuild H = R'R from the immutable tape, retaining dense H_mu scratch.
+
+    R uses the elimination ordering, with its entries stored either on the
+    closure or in the packed triangle. The tape flag also permits dense fallback.
+    Reading the tape avoids overwriting R while assembling the dense Hessian.
+    """
+    from nablaengine.forest_engine.tape import FLAG_LH_SPARSE
+    perm = info["perm"]
+    ancestors = ktree(info["kpar"])["anc"]
+    indices = [-1] * (m.nv * m.nv)
+    idx = st["cl"]["idx"] if st["lh"] else _ptri
+    for r, dof in enumerate(perm):
+        for c in [r] + list(ancestors[r]):
+            indices[r * m.nv + perm[c]] = idx(dof, perm[c])
+    table = "__device__ const short sur_ridx[NV * NV] = {" + ",".join(map(str, indices)) + "};\n"
+    src = src.replace("struct Adj {", table + "struct Adj {", 1)
+    src = src.replace("float L[NNZ_ADJ];", "float L[NTRI];", 1)
+    src = src.replace("adj_sur_hessian(Adj& s, int lane)", "adj_sur_hessian(Adj& s, const float* rec, int lane)")
+    src = src.replace("adj_sur_hessian(s, lane);", "adj_sur_hessian(s, rec, lane);")
+    start = src.index("  for (int i = NV - 1; i >= 0; i--) {  // H = L L'")
+    end = src.index("  const unsigned below", start)
+    original = src[start:end]
+    rebuild = f"""  if (__float_as_uint(__ldcs(rec + OFF_FLAGS)) & {FLAG_LH_SPARSE}u) {{
+    for (int i = 0; i < NV; i++) {{
+      for (int j = lane; j <= i; j += 32) {{
+        float h = 0.f;
+        for (int r = 0; r < NV; r++) {{
+          const int a = sur_ridx[r * NV + i], b = sur_ridx[r * NV + j];
+          if (a >= 0 && b >= 0) h += __ldcs(rec + OFF_LH + a) * __ldcs(rec + OFF_LH + b);
+        }}
+        s.L[TRI(i, j)] = h;
+      }}
+    }}
+    __syncwarp();
+  }} else {{
+""" + original + "  }\n"
+    return src[:start] + rebuild + src[end:]
