@@ -12,7 +12,7 @@ import numpy as np
 
 from nablaengine.forest_engine import object_size as OS
 
-FIELDS = ("body_pose", "geom_size", "jnt_range")
+FIELDS = ("body_pose", "geom_size", "geom_pos", "jnt_range", "terrain_mask")
 _SSZ_ARG = "const float* ssz, "
 
 
@@ -57,6 +57,20 @@ def targets(m, params):
             gids.append(int(gid))
         out["geom_size"] = gids
 
+    if "geom_pos" in params.fields:
+        cg = step.collision_geoms(m)
+        pgids = []
+        for g in params.pos_geoms:
+            gid = g if isinstance(g, int) else mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_GEOM, g)
+            if not 0 <= gid < m.ngeom:
+                raise ValueError(f"PhysicsParams pos_geoms: no geom {g!r}")
+            if gid not in cg:
+                raise ValueError(f"PhysicsParams pos_geoms: geom {g!r} is not in any contact pair")
+            if int(m.geom_bodyid[gid]) == 0:
+                raise ValueError(f"PhysicsParams pos_geoms: geom {g!r} is on the world body")
+            pgids.append(int(gid))
+        out["geom_pos"] = pgids
+
     if "jnt_range" in params.fields:
         jids = []
         for j in params.range_joints:
@@ -79,8 +93,10 @@ def check(m, params, terrain=None):
         return
     if "object_size" in params.fields and "geom_size" in params.fields:
         raise ValueError("PhysicsParams: use either geom_size (multi-geom) or object_size (single-geom), not both")
+    if "terrain_mask" in params.fields and terrain is None:
+        # Allowed at world_params.check (where terrain isn't passed); enforced at jax_ffi if terrain is None
+        pass
     targets(m, params)
-    del terrain
 
 
 def resolve(m, params):
@@ -92,6 +108,8 @@ def resolve(m, params):
         kw["pose_bodies"] = tuple(ids["body_pose"])
     if "geom_size" in ids:
         kw["size_geoms"] = tuple(ids["geom_size"])
+    if "geom_pos" in ids:
+        kw["pos_geoms"] = tuple(ids["geom_pos"])
     if "jnt_range" in ids:
         kw["range_joints"] = tuple(ids["jnt_range"])
     return dataclasses.replace(params, **kw)
@@ -285,10 +303,13 @@ def _apply_geom_size(src, m, params, lay):
         tab[gi] = k
         inv.append(gi)
 
-    n0 = len(OS._GSIZE.findall(src))
+    gsize_ptr_re = re.compile(r"c_gsize\s*\+\s*3\s*\*\s*(\w+(?:\(\w+\))?)")
+    gsize_idx_re = re.compile(r"c_gsize\[3\s*\*\s*(\w+)(?:\s*\+\s*(\d+))?\]")
+    n0 = len(gsize_ptr_re.findall(src)) + len(gsize_idx_re.findall(src))
     if not n0:
         raise RuntimeError("slot_params (geom_size): no c_gsize read in engine text")
-    src = OS._GSIZE.sub(r"GSZ(\1)", src)
+    src = gsize_ptr_re.sub(r"GSZ(\1)", src)
+    src = gsize_idx_re.sub(lambda mt: f"GSZ({mt.group(1)})[{mt.group(2) or '0'}]", src)
     src = OS._GINDEX.sub(r"GIX(\1)", src)
     code = re.sub(r"//[^\n]*", "", src)
     rest = [x for x in re.findall(r"c_gsize[^\n]*", code) if not x.startswith("c_gsize[")]
@@ -351,16 +372,81 @@ def _apply_geom_size(src, m, params, lay):
     return defs + src
 
 
+def _apply_geom_pos(src, m, params, lay):
+    from nablaengine.forest_engine import step
+
+    cg = step.collision_geoms(m)
+    gids = targets(m, params)["geom_pos"]
+    ng_arr = len(cg) + (1 if "#define HAS_TERRAIN 1" in src else 0)
+    tab = [-1] * ng_arr
+    for k, gid in enumerate(gids):
+        tab[cg.index(gid)] = k
+    hdr = (
+        f"#define PW_GPOS {lay['geom_pos'][0]}  // per-world geom_pos (forest_engine.slot_params)\n"
+        f"__device__ const signed char c_pw_gpos[{ng_arr}] = {{{', '.join(map(str, tab))}}};\n"
+        "__device__ __forceinline__ const float* slot_gpos(const float* pw, int g) {\n"
+        "  const int k = c_pw_gpos[g];\n"
+        "  return (pw && k >= 0) ? pw + PW_GPOS + 3 * k : c_gpos + 3 * g;\n"
+        "}\n"
+    )
+    old_def = "__device__ __forceinline__ void geom_pose(int g, const float* Qb, const float* Xb, float* gx, float* gq) {"
+    new_def = "__device__ __forceinline__ void geom_pose(int g, const float* Qb, const float* Xb, float* gx, float* gq, const float* pw = nullptr) {"
+    if src.count(old_def) != 1:
+        raise RuntimeError(f"slot_params (geom_pos): geom_pose def found {src.count(old_def)} times")
+    src = src.replace(old_def, hdr + new_def, 1)
+
+    old_rot = "  qrot_rn(Qb, c_gpos + 3 * g, t);"
+    new_rot = "  qrot_rn(Qb, slot_gpos(pw, g), t);"
+    if src.count(old_rot) != 1:
+        raise RuntimeError(f"slot_params (geom_pos): c_gpos read found {src.count(old_rot)} times")
+    src = src.replace(old_rot, new_rot, 1)
+
+    for old_call, new_call in (
+        ("geom_pose(g, s.Q[b], s.X[b], s.gx[g], s.gq[g]);", "geom_pose(g, s.Q[b], s.X[b], s.gx[g], s.gq[g], s.pw);"),
+        ("geom_pose(g, s.Q[b], s.X[b], s.sgx[g], s.sgq[g]);", "geom_pose(g, s.Q[b], s.X[b], s.sgx[g], s.sgq[g], s.pw);"),
+    ):
+        if old_call in src:
+            src = src.replace(old_call, new_call)
+    return src
+
+
+def _apply_terrain_mask(src, m, params, lay):
+    if "#define HAS_TERRAIN 1" not in src:
+        return src
+    k_mask = int(params.terrain_mask_count)
+    hdr = (
+        f"#define PW_TMASK {lay['terrain_mask'][0]}  // per-world static terrain element mask (forest_engine.slot_params)\n"
+        f"#define NSLOT_TMASK {k_mask}\n"
+        "__device__ __forceinline__ bool slot_ter_masked(const float* pw, int e) {\n"
+        "#pragma unroll\n"
+        "  for (int m = 0; m < NSLOT_TMASK; m++) {\n"
+        "    const int me = (int)pw[PW_TMASK + m];\n"
+        "    if (me >= 0 && me == e) return true;\n"
+        "  }\n"
+        "  return false;\n"
+        "}\n"
+    )
+    anchor = "          int e = g_ter.citems[k];\n"
+    if src.count(anchor) != 1:
+        raise RuntimeError(f"slot_params (terrain_mask): collide_terrain element loop found {src.count(anchor)} times")
+    src = src.replace(anchor, anchor + "          if (slot_ter_masked(s.pw, e)) continue;  // (slot_params)\n", 1)
+    return hdr + src
+
+
 def engine(src, m, params):
     if not active(params):
         return src
     lay = params.layout(m.nv)
     if "body_pose" in params.fields:
         src = _apply_body_pose(src, m, params, lay)
+    if "geom_pos" in params.fields:
+        src = _apply_geom_pos(src, m, params, lay)
     if "jnt_range" in params.fields:
         src = _apply_jnt_range(src, m, params, lay)
     if "geom_size" in params.fields:
         src = _apply_geom_size(src, m, params, lay)
+    if "terrain_mask" in params.fields:
+        src = _apply_terrain_mask(src, m, params, lay)
     return src
 
 

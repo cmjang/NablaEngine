@@ -329,9 +329,85 @@ def run_200_catalog_benchmark(extra_dofs: int = 0, batch: int = 4096):
           f"fwd={np.median(fwd_t):.2f} ms, fwd+bwd={np.median(tot_t):.2f} ms", flush=True)
 
 
+def test_geom_pos_and_terrain_mask():
+    """Verify per-world geom_pos parity and per-world static terrain element masking."""
+    from nablaengine.terrain import Terrain, TerrainConfig
+
+    print("\n=== Testing geom_pos parity & per-world terrain_mask ===", flush=True)
+    xml_tpl = _make_scene_xml(extra_articulated_dofs=0).replace(
+        '<pair geom1="floor" geom2="slot_box_g" condim="3" friction="0.6 0.6"/>',
+        '<pair geom1="floor" geom2="slot_box_g" condim="3" friction="0.6 0.6"/>\n'
+        '    <pair geom1="floor" geom2="pusher_g" condim="3" friction="0.6 0.6"/>',
+    )
+    m = mujoco.MjModel.from_xml_string(xml_tpl)
+    engines.prefer_forest(m)
+
+    slots = [
+        SlotDef("hinge", "slot_door", "slot_door_g", "slot_door_j"),
+        SlotDef("slide", "slot_drawer", "slot_drawer_g", "slot_drawer_j"),
+        SlotDef("free", "slot_box", "slot_box_g", "slot_box_j"),
+    ]
+    # Catalog: World 0 masks static terrain box 0 (blocking pusher) and places dynamic door at shifted geom_pos;
+    # World 1 does NOT mask static terrain box 0 -> pusher hits static box 0!
+    cat = [
+        CatalogItem("hinge", pos=(0.40, -0.20, 0.40), quat=(1.0, 0.0, 0.0, 0.0),
+                    size=(0.04, 0.22, 0.20), mass=1.2, inertia=(0.02, 0.02, 0.02),
+                    jnt_range=(-0.1, 1.4), init_q=0.0, geom_pos=(0.0, 0.22, 0.0), terrain_elem_id=0),
+        CatalogItem("slide", pos=(0.80, 0.60, 0.30), quat=(1.0, 0.0, 0.0, 0.0),
+                    size=(0.14, 0.14, 0.08), mass=1.5, inertia=(0.02, 0.02, 0.02),
+                    jnt_range=(0.0, 0.35), init_q=0.0, terrain_elem_id=-1),
+        CatalogItem("free", pos=(0.0, -0.50, 0.07), quat=(1.0, 0.0, 0.0, 0.0),
+                    size=(0.07, 0.07, 0.07), mass=0.8, inertia=(0.005, 0.005, 0.005), terrain_elem_id=-1),
+    ]
+    pool = DynamicSlotPool(m, slots, cat, size_max=[(0.08, 0.25, 0.30), (0.20, 0.20, 0.15), (0.12, 0.12, 0.12)])
+    assert DynamicSlotPool.should_use_pool(total_dofs=200, total_trees=50)
+    assert not DynamicSlotPool.should_use_pool(total_dofs=40, total_trees=8)
+
+    params = pool.physics_params(use_geom_pos=True, use_terrain_mask=True)
+    tcfg = TerrainConfig(geoms=("pusher_g",), floor=True, mode="analytic")
+    art = torch_ffi.build("sm_86", model=m, foot_pairs=[0], terrain=tcfg, params=params, set_current=False)
+    info = torch_ffi.init(device="cuda:0", artifact=str(art))
+
+    # Static terrain box 0 sits right at x=0.18 in front of pusher (z=0.40)
+    I9 = np.eye(3, dtype=np.float64).ravel()
+    boxes = np.array([
+        np.concatenate([[0.18, 0.0, 0.40], I9, [0.04, 0.20, 0.20]]),  # elem 0: blocks pusher unless masked!
+    ], dtype=np.float64)
+    torch_ffi.set_terrain(Terrain(boxes=boxes), device="cuda:0", cell=1.0)
+
+    # World 0: binds catalog[0] (which masks terrain elem 0!) -> pusher passes x=0.18 freely!
+    # World 1: parked slots (terrain_mask = [-1, -1, -1]) -> pusher collides with terrain elem 0 and stops!
+    sel = np.array([[0, 1, 2], [-1, -1, -1]], dtype=np.int64)
+    q0, v0, com = pool.pack_reset(sel, info, params)
+    q0[:, 0] = 0.08  # pusher starts at x=0.08, radius 0.06 -> front at 0.14
+    u0 = np.zeros((2, m.nu), np.float32)
+    u0[:, 0] = 0.60  # drive strongly toward +x (through x=0.18)
+
+    q = torch.tensor(q0, dtype=torch.float32, device="cuda:0", requires_grad=True)
+    v = torch.tensor(v0, dtype=torch.float32, device="cuda:0", requires_grad=True)
+    u = torch.tensor(u0, dtype=torch.float32, device="cuda:0", requires_grad=True)
+    warm = torch.zeros_like(v)
+    fric = torch.full((2,), 0.6, dtype=torch.float32, device="cuda:0")
+    com_t = torch.tensor(com, dtype=torch.float32, device="cuda:0")
+
+    qt, vt, wt = q, v, warm
+    for _ in range(15):
+        qt, vt, wt = torch_ffi.step(qt, vt, wt, u, fric, com_t, iterations=10, substeps=4, normal=3, clamp_kv=0)
+    x_masked = float(qt[0, 0].item())
+    x_unmasked = float(qt[1, 0].item())
+    print(f"  pusher x after 15 steps: masked(elem 0 hidden)={x_masked:.4f} m, unmasked(hits elem 0)={x_unmasked:.4f} m", flush=True)
+    assert x_masked > 0.25, f"World 0 should pass masked static box 0 (got x={x_masked})"
+    assert x_unmasked < 0.12, f"World 1 should stop at unmasked static box 0 (got x={x_unmasked})"
+    # Verify dynamic door in World 0 actually got hit (because its shifted geom_pos=(0, 0.22, 0) put it at y=0.02!)
+    door_q = float(qt[0, 1].item())
+    print(f"  world 0 dynamic door angle (with shifted geom_pos)={door_q:.4f} rad", flush=True)
+    assert abs(door_q) > 0.05, f"World 0 pusher should have pushed the dynamic door with shifted geom_pos (got {door_q})"
+    print("  geom_pos + terrain_mask verification PASSED!", flush=True)
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--mode", choices=("small", "wide", "sleep", "bench-small", "bench-wide"), default="small")
+    ap.add_argument("--mode", choices=("small", "wide", "sleep", "bench-small", "bench-wide", "geom-pos-terrain"), default="small")
     args = ap.parse_args()
     if args.mode == "small":
         test_parity(extra_dofs=0, surrogate=False, sleeping=False)
@@ -343,6 +419,8 @@ def main():
         run_200_catalog_benchmark(extra_dofs=0, batch=4096)
     elif args.mode == "bench-wide":
         run_200_catalog_benchmark(extra_dofs=64, batch=4096)
+    elif args.mode == "geom-pos-terrain":
+        test_geom_pos_and_terrain_mask()
 
 
 if __name__ == "__main__":

@@ -27,6 +27,8 @@ class CatalogItem:
     inertia: tuple[float, float, float] = (0.01, 0.01, 0.01)
     jnt_range: tuple[float, float] = (0.0, 1.57)
     init_q: float = 0.0
+    geom_pos: tuple[float, float, float] | None = None
+    terrain_elem_id: int = -1
 
 
 @dataclass(frozen=True)
@@ -82,7 +84,25 @@ class DynamicSlotPool:
         mx = np.broadcast_to(np.asarray(size_max, np.float64), (len(self.slots), 3))
         self.size_max = tuple(tuple(float(v) for v in row) for row in mx)
 
-    def physics_params(self, extra_fields: tuple[str, ...] = (), **extra_kw) -> PhysicsParams:
+    @staticmethod
+    def should_use_pool(
+        total_dofs: int,
+        total_trees: int = 0,
+        *,
+        dof_threshold: int = 64,
+        tree_threshold: int = 32,
+    ) -> bool:
+        """Enable dynamic slot pooling only when scene complexity exceeds static-compilation thresholds."""
+        return int(total_dofs) > int(dof_threshold) or int(total_trees) > int(tree_threshold)
+
+    def physics_params(
+        self,
+        extra_fields: tuple[str, ...] = (),
+        *,
+        use_geom_pos: bool = False,
+        use_terrain_mask: bool = False,
+        **extra_kw,
+    ) -> PhysicsParams:
         """Build the PhysicsParams specification required by this slot pool."""
         fields = list(extra_fields)
         kw = dict(extra_kw)
@@ -93,9 +113,15 @@ class DynamicSlotPool:
             fields.append("geom_size")
             kw["size_geoms"] = tuple(sl.geom for sl in self.slots)
             kw["size_max"] = self.size_max
+        if use_geom_pos and self.slots and "geom_pos" not in fields:
+            fields.append("geom_pos")
+            kw["pos_geoms"] = tuple(sl.geom for sl in self.slots)
         if self.range_slots and "jnt_range" not in fields:
             fields.append("jnt_range")
             kw["range_joints"] = tuple(self.slots[i].joint for i in self.range_slots)
+        if use_terrain_mask and self.slots and "terrain_mask" not in fields:
+            fields.append("terrain_mask")
+            kw["terrain_mask_count"] = len(self.slots)
         if self.slots and "body_inertial" not in fields:
             fields.append("body_inertial")
             kw["inertial_bodies"] = tuple(sl.body for sl in self.slots)
@@ -137,7 +163,9 @@ class DynamicSlotPool:
         # Prepare per-world slot parameter arrays
         bpose = np.zeros((B, len(self.pose_slots), 7), np.float32)
         gsize = np.zeros((B, K, 3), np.float32)
+        gpos = np.zeros((B, K, 3), np.float32)
         jrange = np.zeros((B, len(self.range_slots), 2), np.float32)
+        tmask = np.full((B, K), -1.0, np.float32)
         inert_bodies = list(params.inertial_bodies)
         inert = np.zeros((B, len(inert_bodies), 7), np.float32)
         # Initialize non-slot inertial bodies to model defaults
@@ -166,6 +194,7 @@ class DynamicSlotPool:
             # Default parked state
             park_pos = np.array([100.0 + 3.0 * s_idx, 100.0, self.park_z - 3.0 * s_idx], np.float32)
             gsize[:, s_idx] = np.minimum(np.asarray(m.geom_size[gid], np.float32), np.asarray(self.size_max[s_idx], np.float32))
+            gpos[:, s_idx] = np.asarray(m.geom_pos[gid], np.float32)
             inert[:, in_idx, 0] = float(m.body_mass[bid])
             inert[:, in_idx, 1:4] = np.asarray(m.body_inertia[bid], np.float32)
             if p_idx is not None:
@@ -193,6 +222,9 @@ class DynamicSlotPool:
                 q_norm = np.asarray(item.quat, np.float64)
                 q_norm = (q_norm / np.linalg.norm(q_norm)).astype(np.float32)
                 gsize[mask, s_idx] = np.asarray(item.size, np.float32)
+                if item.geom_pos is not None:
+                    gpos[mask, s_idx] = np.asarray(item.geom_pos, np.float32)
+                tmask[mask, s_idx] = float(item.terrain_elem_id)
                 inert[mask, in_idx, 0] = float(item.mass)
                 inert[mask, in_idx, 1:4] = np.asarray(item.inertia, np.float32)
                 if sl.kind == "free":
@@ -211,8 +243,12 @@ class DynamicSlotPool:
             pvals["body_pose"] = bpose.reshape(B, -1)
         if "geom_size" in params.fields:
             pvals["geom_size"] = gsize.reshape(B, -1)
+        if "geom_pos" in params.fields:
+            pvals["geom_pos"] = gpos.reshape(B, -1)
         if "jnt_range" in params.fields:
             pvals["jnt_range"] = jrange.reshape(B, -1)
+        if "terrain_mask" in params.fields:
+            pvals["terrain_mask"] = tmask.reshape(B, -1)
         if "body_inertial" in params.fields:
             pvals["body_inertial"] = inert.reshape(B, -1)
 

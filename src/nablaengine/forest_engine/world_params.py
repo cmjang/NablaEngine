@@ -7,7 +7,7 @@ from nablaengine.g1_engine import world_params as G
 FOREST_FIELDS = ("foot_solref", "foot_solimp", "dof_damping", "dof_armature", "dof_frictionloss", "frictionloss_solref",
                  "frictionloss_solimp", "torso_mass", "torso_inertia", "foot_torsional", "object_size", "gravity",
                  "xfrc", "body_inertial", "sole_thickness", "foot_offset", "actuator_kp", "actuator_kv",
-                 "body_pose", "geom_size", "jnt_range")
+                 "body_pose", "geom_size", "geom_pos", "jnt_range", "terrain_mask")
 
 ADJ_GCTRL = ("  for (int i = lane; i < NU; i += 32) gctrl[(size_t)w * NU + i] = s.ubar[i];\n",
              "  for (int i = lane; i < NU; i += 32) gctrl[(size_t)w * (NU + NPARAM + 1) + i] = s.ubar[i];  // (world_params)\n"

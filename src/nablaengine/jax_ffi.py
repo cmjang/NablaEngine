@@ -1032,12 +1032,12 @@ def library_sources(m, foot_pairs, forward_unit=False, target=None, terrain=None
             m = slot_params.bound_model(m, params)
     elif ({"object_size", "gravity", "xfrc", "body_inertial", "sole_thickness", "foot_offset", "dof_frictionloss",
            "frictionloss_solref", "frictionloss_solimp", "actuator_kp", "actuator_kv",
-           "body_pose", "geom_size", "jnt_range"} & set(params.fields)
+           "body_pose", "geom_size", "geom_pos", "jnt_range", "terrain_mask"} & set(params.fields)
           or getattr(params, "invweight0", "model") != "model"):
         bad = [f for f in params.fields if f in ("object_size", "gravity", "xfrc", "body_inertial", "sole_thickness",
                                                  "foot_offset", "dof_frictionloss", "frictionloss_solref",
                                                  "frictionloss_solimp", "actuator_kp", "actuator_kv",
-                                                 "body_pose", "geom_size", "jnt_range")]
+                                                 "body_pose", "geom_size", "geom_pos", "jnt_range", "terrain_mask")]
         bad += [f"invweight0={params.invweight0!r}"] if params.invweight0 != "model" else []
         raise ValueError(f"PhysicsParams {bad}: the forest engine only (this model goes to the G1 engine; route it "
                          "with nablaengine.engines.prefer_forest)")
