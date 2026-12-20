@@ -7,9 +7,22 @@ ADJ_STRUCT = (
     "  float u[NU], soft;  // the world's ctrl and delta (clamp_soft) for lam_soft (120 B: still 9 worlds per SM)\n#endif\n"
     + ADJ_PARAMS +
     "  int sur_on;  // cone_mu > 0 or impulse_clip finite\n"
-    "  float sgx[NGEOMC][3], sgq[NGEOMC][4];  // adj_sur_hessian: the collision geoms' poses\n"
-    "  float sjr[6][NV];  // adj_sur_hessian: the rows J_e of one contact (pyramid rows 0-3, spin rows 4-5)\n"
     "};")
+
+ADJ_UB_STRUCT = (
+    "      float A2[NB][3];  // channel 2's linear acceleration\n"
+    "      float Vl[NB][3], Vy[NB][3];  // linear parts of the twists of lambda, -y\n",
+    "      union {  // (surrogate.py: sgx/sgq/sjr live only in adj_solves, before adj_tree_down writes A2/Vl/Vy)\n"
+    "        struct {\n"
+    "          float A2[NB][3];  // channel 2's linear acceleration\n"
+    "          float Vl[NB][3], Vy[NB][3];  // linear parts of the twists of lambda, -y\n"
+    "        };\n"
+    "        struct {\n"
+    "          float sgx[NGEOMC][3], sgq[NGEOMC][4];  // adj_sur_hessian: the collision geoms' poses\n"
+    "          float sjr[4][32];  // adj_sur_hessian: compacted active-support rows J_e (KDOF <= 32)\n"
+    "          unsigned char sdof[32];  // adj_sur_hessian: compacted active-support dof indices\n"
+    "        };\n"
+    "      };\n")
 
 DEVICE = r"""
 // ---------------------------------------------------------------- contact-gradient surrogates (surrogate.py)
@@ -130,7 +143,11 @@ SOLVE_SUR = ("  for (int e = lane; e < NTRI; e += 32) s.L[e] = __ldcs(rec + OFF_
              "  for (int i = lane; i < NV; i += 32) s.lam[i] = s.abar[i];\n"
              "#if DK_ADJ_STAGE >= 2 && DK_ADJ_CONTACTS\n"
              "  if (s.sur_mu > 0.f) {  // the cone relaxation: lambda = H_mu^-1 a* bar (surrogate.py)\n"
+             "#if DK_ADJ_WARPS == 2\n"
+             "    asm volatile(\"bar.sync 1, 64;\" ::: \"memory\");  // wait for warp 1's poses before reading s.Q / s.X\n"
+             "#else\n"
              "    __syncwarp();\n"
+             "#endif\n"
              "    adj_sur_hessian(s, lane);\n"
              "    chol_solve_compact(s.L, s.L, s.lam, lane);\n"
              "    return;\n"
@@ -284,11 +301,16 @@ __device__ __noinline__ void adj_sur_hessian(Adj& s, int lane) {
       for (int q = 0; q < 18; q++) w[q] = __shfl_sync(0xffffffffu, cw[q], j);
       const int c1 = cj & 255, c2 = (cj >> 8) & 255, dm = cj >> 16;
       const unsigned m1 = c_ancmask[c1], m2 = c_ancmask[c2];
-      for (int i = lane; i < NV; i += 32) {  // the rows J_e on dof i
-        const int bi = c_dofbody[i];
-        float col[3] = {0.f, 0.f, 0.f}, ang[3] = {0.f, 0.f, 0.f}, sg = 0.f;
-        if (((m1 ^ m2) >> bi) & 1u) {
-          sg = (m2 >> bi) & 1u ? 1.f : -1.f;
+      int nd = 0;
+      for (int i0 = 0; i0 < NV; i0 += 32) {  // compact active support dofs (nd <= KDOF <= 32) into one warp
+        const int i = i0 + lane;
+        const bool act = i < NV && ((((m1 ^ m2) >> c_dofbody[i]) & 1u) != 0);
+        const unsigned am = __ballot_sync(0xffffffffu, act);
+        if (act) {
+          const int k_slot = nd + __popc(am & below);
+          const int bi = c_dofbody[i];
+          float col[3] = {0.f, 0.f, 0.f}, ang[3] = {0.f, 0.f, 0.f};
+          const float sg = (m2 >> bi) & 1u ? 1.f : -1.f;
           const int jt = JT_OF(bi), k = i - c_dadr[bi];
           if (jt == JFREE && k < 3) col[k] = 1.f;
           else {
@@ -306,17 +328,16 @@ __device__ __noinline__ void adj_sur_hessian(Adj& s, int lane) {
               cross(z, r, col);
             }
           }
+          const float cn = w[3] * col[0] + w[4] * col[1] + w[5] * col[2];
+          const float c1t = w[6] * col[0] + w[7] * col[1] + w[8] * col[2];
+          const float c2t = w[9] * col[0] + w[10] * col[1] + w[11] * col[2];
+          s.sdof[k_slot] = (unsigned char)i;
+          s.sjr[0][k_slot] = sg * cn;
+          s.sjr[1][k_slot] = dm >= 3 ? sg * c1t : 0.f;
+          s.sjr[2][k_slot] = dm >= 3 ? sg * c2t : 0.f;
+          s.sjr[3][k_slot] = sg * (w[3] * ang[0] + w[4] * ang[1] + w[5] * ang[2]);  // n . z (spin rows)
         }
-        const float cn = w[3] * col[0] + w[4] * col[1] + w[5] * col[2];
-        const float c1t = w[6] * col[0] + w[7] * col[1] + w[8] * col[2];
-        const float c2t = w[9] * col[0] + w[10] * col[1] + w[11] * col[2];
-        if (dm >= 3) {
-          // n, t1, t2 components; the pyramid rows u_e = n +- mu t_k are formed in the update (below)
-          s.sjr[0][i] = sg * cn; s.sjr[1][i] = sg * c1t; s.sjr[2][i] = sg * c2t;
-        } else {
-          s.sjr[0][i] = sg * cn; s.sjr[1][i] = 0.f; s.sjr[2][i] = 0.f;
-        }
-        s.sjr[3][i] = sg * (w[3] * ang[0] + w[4] * ang[1] + w[5] * ang[2]);  // n . z (spin rows)
+        nd += __popc(am);
       }
       __syncwarp();
       // the contact's friction coefficients (the pair of contact c0 + j: its table entry)
@@ -328,10 +349,18 @@ __device__ __noinline__ void adj_sur_hessian(Adj& s, int lane) {
 #else
       const float musj = 0.f;
 #endif
-      for (int a = 0; a < NV; a++) {
-        const float na = s.sjr[0][a], t1a = s.sjr[1][a], t2a = s.sjr[2][a], sa = s.sjr[3][a];
-        for (int bb = lane; bb <= a; bb += 32) {
-          const float nb_ = s.sjr[0][bb], t1b = s.sjr[1][bb], t2b = s.sjr[2][bb], sb = s.sjr[3][bb];
+      const int db = lane < nd ? (int)s.sdof[lane] : 0;
+      const float nb_ = lane < nd ? s.sjr[0][lane] : 0.f;
+      const float t1b = lane < nd ? s.sjr[1][lane] : 0.f;
+      const float t2b = lane < nd ? s.sjr[2][lane] : 0.f;
+      const float sb = lane < nd ? s.sjr[3][lane] : 0.f;
+      for (int a = 0; a < nd; a++) {
+        const int da = __shfl_sync(0xffffffffu, db, a);
+        const float na = __shfl_sync(0xffffffffu, nb_, a);
+        const float t1a = __shfl_sync(0xffffffffu, t1b, a);
+        const float t2a = __shfl_sync(0xffffffffu, t2b, a);
+        const float sa = __shfl_sync(0xffffffffu, sb, a);
+        if (lane <= a) {
           float acc = 0.f;
           if (dm >= 3) {
             const float u0a = na + muj * t1a, u0b = nb_ + muj * t1b, u1a = na - muj * t1a, u1b = nb_ - muj * t1b;
@@ -344,7 +373,7 @@ __device__ __noinline__ void adj_sur_hessian(Adj& s, int lane) {
           } else {
             acc = w[12] * na * nb_;
           }
-          s.L[TRI(a, bb)] += acc;
+          s.L[TRI(da, db)] += acc;
         }
       }
       __syncwarp();
@@ -466,6 +495,7 @@ def apply(src, m, params=None):
     tors = bool(params) and "foot_torsional" in params.fields
     mus = "(PFOOT(pair) ? s.musw : PMUS(pair))" if tors else "PMUS(pair)"
     src = _rep(src, *ADJ_STRUCT)
+    src = _rep(src, *ADJ_UB_STRUCT)
     src = _rep(src, DECL_ANCHOR, DEVICE + DECL + DECL_ANCHOR)
     src = _rep(src, SOLVE, SOLVE_SUR)
     call4 = PSI_CALL4.replace("PMUS(pair)", mus)

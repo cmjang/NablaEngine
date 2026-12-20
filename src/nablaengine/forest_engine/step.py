@@ -2687,22 +2687,46 @@ __device__ void substep_post(S& s, int iterations, int lane, int* niter_out, flo
   const float h = c_misc[0];
   int ncon = uniform_int(min(s.ncon, MAXCON), CON_BITS);
   PROF_START();
-  // Newton solver from the warm start (or qacc_smooth when that is cheaper)
+  // Newton solver from the warm start (or qacc_smooth when that is cheaper).
+  // Fast paths: (1) if warm start is identically zero, M*0 = 0 and J*0 = 0 without matvec/rows_jv;
+  // (2) at qacc0 = M^-1 qsm, the quadratic term 0.5*(Ma - qsm)*(qacc0 - qacc0) is identically 0, so cost0 does not
+  // need matvec(M, qacc0); only when qacc0 wins do we set Ma = qsm (exact since M*qacc0 = qsm).
   const float scale = 1.f / (c_sopt[1] * NV), tol = c_sopt[2];
-  refresh(s, lane);
+  bool warm_nz = false;
+  for (int i = lane; i < NV; i += 32) warm_nz |= (s.qacc[i] != 0.f);
+  if (__any_sync(0xffffffffu, warm_nz)) {
+    refresh(s, lane);
+  } else {
+    for (int i = lane; i < NV; i += 32) s.Ma[i] = 0.f;
+    for (int r = lane; r < s.nefc; r += 32) s.efc_jar[r] = -s.efc_aref[r];
+    __syncwarp();
+  }
   float cost = total_cost(s, lane);
   // the warm start's qacc, Ma and jar kept in tmp, p and efc_jv (all free here; SimN's Mp shares tmp's storage) in
   // case it stays the start
   for (int i = lane; i < NV; i += 32) { s.tmp[i] = s.qacc[i]; s.qacc[i] = s.qacc0[i]; s.p[i] = s.Ma[i]; }
   for (int r = lane; r < s.nefc; r += 32) s.efc_jv[r] = s.efc_jar[r];
   __syncwarp();
-  refresh(s, lane);
-  float cost0 = total_cost(s, lane);
+  rows_jv(s, s.qacc, s.efc_jar, lane);
+  SUBPROF(19);
+  for (int r = lane; r < s.nefc; r += 32) s.efc_jar[r] -= s.efc_aref[r];
+  __syncwarp();
+  float cost0 = 0.f;
+  for (int r = lane; r < s.nefc; r += 32) {
+    float ds, dd, c;
+    row_eval(s, r, s.efc_jar[r], &ds, &dd, &c);
+    cost0 += c;
+  }
+  cost0 = warp_sum(cost0);
   if (UNIFORM(cost0 > cost)) {
     for (int i = lane; i < NV; i += 32) { s.qacc[i] = s.tmp[i]; s.Ma[i] = s.p[i]; }
     for (int r = lane; r < s.nefc; r += 32) s.efc_jar[r] = s.efc_jv[r];
     __syncwarp();
-  } else cost = cost0;
+  } else {
+    for (int i = lane; i < NV; i += 32) s.Ma[i] = s.qsm[i];
+    __syncwarp();
+    cost = cost0;
+  }
   PROF(5);
   newton_grad(s, lane);
   PROF(6);
@@ -2756,20 +2780,26 @@ __device__ void substep_post(S& s, int iterations, int lane, int* niter_out, flo
     float a1 = 0.f, a2 = 0.f;
     for (int i = lane; i < NV; i += 32) { a1 += (s.Ma[i] - s.qsm[i]) * s.p[i]; a2 += s.p[i] * s.Mp[i]; }
     a1 = warp_sum(a1); a2 = warp_sum(a2);
-    // the lane's rows r = lane + 32 t stay in registers for all steps (jar, J p, D, frictionloss bound; zeros past
-    // nefc: inactive, no contribution), their pieces as 2-bit codes; a Newton step's test whether it kept every row on
-    // its piece (then it landed on the exact minimizer) is done by the next pass over the rows
+    // Cache the first LS_REG tiles (up to 128 rows) in registers; beyond that, read directly from shared memory
+    // (s.efc_jar / s.efc_jv / s.efc_D) so large-NEFC builds (e.g. RT=20 at 83 DOF) do not spill rx/rj/rD/rF to
+    // local memory (STACK: 216B -> 0B on sm_86/89/120). Bitwise identical to full register arrays.
     constexpr int RT = (NEFC + 31) / 32;
+    constexpr int LS_REG = RT < 4 ? RT : 4;
     typedef typename ZWord<(RT <= 16)>::T ZT;  // 2 bits per row
     static_assert(RT <= 32, "the rows' piece codes in 64 bits");
     const int nefc = s.nefc;
-    float rx[RT], rj[RT], rD[RT], rF[RT];
+    float rx[LS_REG], rj[LS_REG], rD[LS_REG];
+#if NFLOSS
+    float rF[LS_REG];
+#endif
 #pragma unroll
-    for (int t = 0; t < RT; t++) {
+    for (int t = 0; t < LS_REG; t++) {
       int r = lane + 32 * t;
       bool v = r < nefc;
       rx[t] = v ? s.efc_jar[r] : 0.f; rj[t] = v ? s.efc_jv[r] : 0.f; rD[t] = v ? s.efc_D[r] : 0.f;
+#if NFLOSS
       rF[t] = row_floss(s, r);
+#endif
     }
     float alpha = 0.f, lo = 0.f, hi = 1e30f, d0 = 0.f;
     ZT zprev = 0u;
@@ -2778,11 +2808,27 @@ __device__ void substep_post(S& s, int iterations, int lane, int* niter_out, flo
       float fd = 0.f, fdd = 0.f;
       ZT z = 0u;
 #pragma unroll
-      for (int t = 0; t < RT; t++) {
+      for (int t = 0; t < LS_REG; t++) {
         if (32 * t >= nefc) break;
         float ds, dd, jv = rj[t];
-        z |= (ZT)row_piece(lane + 32 * t, rx[t] + alpha * jv, rD[t], rF[t], &ds, &dd) << (2 * t);
+#if NFLOSS
+        float fl = rF[t];
+#else
+        float fl = 0.f;
+#endif
+        z |= (ZT)row_piece(lane + 32 * t, rx[t] + alpha * jv, rD[t], fl, &ds, &dd) << (2 * t);
         fd += ds * jv; fdd += dd * jv * jv;
+      }
+      if (nefc > 32 * LS_REG) {
+        for (int t = LS_REG; t < RT; t++) {
+          if (32 * t >= nefc) break;
+          int r = lane + 32 * t;
+          bool v = r < nefc;
+          float xr = v ? s.efc_jar[r] : 0.f, jv = v ? s.efc_jv[r] : 0.f, Dr = v ? s.efc_D[r] : 0.f;
+          float fl = row_floss(s, r), ds, dd;
+          z |= (ZT)row_piece(r, xr + alpha * jv, Dr, fl, &ds, &dd) << (2 * t);
+          fd += ds * jv; fdd += dd * jv * jv;
+        }
       }
       if (__all_sync(0xffffffffu, newton && z == zprev)) break;  // the last Newton step kept every row on its piece
       if (k == 40) break;
@@ -2810,16 +2856,36 @@ __device__ void substep_post(S& s, int iterations, int lane, int* niter_out, flo
     }
     bool chg = false;  // a row of this lane changes its zone (tape: the Hessian factored above is then out of date)
 #pragma unroll
-    for (int t = 0; t < RT; t++) {
+    for (int t = 0; t < LS_REG; t++) {
       int r = lane + 32 * t;
       if (32 * t >= nefc) break;
       if (r < nefc) {
+#if NFLOSS
+        float fl = rF[t];
+#else
+        float fl = 0.f;
+#endif
         float xn = rx[t] + alpha * rj[t], ds, dd;
-        int z0 = row_piece(r, rx[t], rD[t], rF[t], &ds, &dd), z1 = row_piece(r, xn, rD[t], rF[t], &ds, &dd);
+        int z0 = row_piece(r, rx[t], rD[t], fl, &ds, &dd), z1 = row_piece(r, xn, rD[t], fl, &ds, &dd);
         chg |= z0 != z1;
-        g += row_cost(z1, xn, rD[t], rF[t]);
+        g += row_cost(z1, xn, rD[t], fl);
         s.efc_jar[r] = xn;
         s.efc_jv[r] = -ds;  // the line search's J p is not needed any more
+      }
+    }
+    if (nefc > 32 * LS_REG) {
+      for (int t = LS_REG; t < RT; t++) {
+        int r = lane + 32 * t;
+        if (32 * t >= nefc) break;
+        if (r < nefc) {
+          float xr = s.efc_jar[r], jv = s.efc_jv[r], Dr = s.efc_D[r], fl = row_floss(s, r);
+          float xn = xr + alpha * jv, ds, dd;
+          int z0 = row_piece(r, xr, Dr, fl, &ds, &dd), z1 = row_piece(r, xn, Dr, fl, &ds, &dd);
+          chg |= z0 != z1;
+          g += row_cost(z1, xn, Dr, fl);
+          s.efc_jar[r] = xn;
+          s.efc_jv[r] = -ds;
+        }
       }
     }
     zsame = !__any_sync(0xffffffffu, chg);  // then the next H is this one

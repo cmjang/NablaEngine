@@ -1375,7 +1375,11 @@ __device__ void adj_substep(Adj& s, const float* rec, int lane, float* dbg, cons
   }
   adj_integrator(s, lane);  // A1
   adj_solves(s, rec, lane);  // A1, A2
+#ifdef DK_ADJ_SURR
+  if (!(s.sur_mu > 0.f)) asm volatile("bar.sync 1, 64;" ::: "memory");  // (sur_mu > 0 already synced in adj_solves)
+#else
   asm volatile("bar.sync 1, 64;" ::: "memory");  // warp 1's poses
+#endif
 #else
   __syncwarp();
   APROF(APROF_RECORD);
@@ -1727,6 +1731,9 @@ def cuda_source(m, max_contacts=None, terrain=None, max_rows=None, params=None, 
         src = slot_params.engine(src, m, params)
     if not sleeping:  # (the sleeping schedule edits the serial solves)
         src = nv128.apply_level(src, m)
+        if not islands:
+            from nablaengine.forest_engine import level_tree
+            src = level_tree.apply_small(src, m)
     return src
 
 

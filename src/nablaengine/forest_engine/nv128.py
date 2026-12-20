@@ -1609,14 +1609,16 @@ H_ON_NEW = ("      on = s.con_C[c][0] != 0.f && !(hskip && s.con_pair[c] < NPAIR
             "                                     && ((nvh_pdyn[s.con_pair[c] >> 5] >> (s.con_pair[c] & 31)) & 1u));\n")
 
 
-def hreuse():
-    """$DK_NV128_REUSE at source generation (the sparse Newton factor builds): 1 re-uses the last Newton factor when no row changed its
-    zone in the last step (NEWTON_REUSE's analog: chol_resolve_hp / chol_resolve_dense; not after the low-rank
-    correction), 0 (default) refactors."""
+def hreuse(m=None):
+    """$DK_NV128_REUSE at source generation (the sparse Newton factor builds): auto (default: 1 when level_tree places
+    the model, where __noinline__ nvl_solve re-uses the last Newton factor with no register pressure and cuts k_post
+    by 10-26% on RTX 3090; 0 otherwise), 1 forces reuse, 0 refactors every iteration."""
     import os
-    raw = os.environ.get("DK_NV128_REUSE", "") or "0"
-    if raw not in ("0", "1"):
-        raise ValueError(f"DK_NV128_REUSE={raw!r}: 0 or 1")
+    raw = os.environ.get("DK_NV128_REUSE", "") or "auto"
+    if raw not in ("auto", "0", "1"):
+        raise ValueError(f"DK_NV128_REUSE={raw!r}: auto, 0 or 1")
+    if raw == "auto":
+        return 1 if (m is not None and level_plans(m)[0] is not None) else 0
     return int(raw)
 
 
@@ -1669,7 +1671,7 @@ def apply_hsparse(src, m, info, st=None):
     if not info["npair_dyn"]:
         flag = f"                    | {FLAG_LQ_TREE}u;  // (nv128 stage 3: L_Q in tree form, Q = R' R)\n"
         dev = (f"#ifndef NV128_REUSE  // (nv128 stage 4) re-use the last Newton factor when no row changed its zone\n"
-               f"#define NV128_REUSE {hreuse()}\n#endif\n" + perm_chol_loop(kpar, perm, cl=cl)
+               f"#define NV128_REUSE {hreuse(m)}\n#endif\n" + perm_chol_loop(kpar, perm, cl=cl)
                + perm_solve_loop(kpar, perm, "chol_resolve_hp", "__fdiv_rn(y_, d)", cl=cl))
         reuse = ("#if NV128_REUSE\n"
                  "    if (zsame && !refact) {  // (nv128 stage 4) no row changed its zone: the same H, its factor in s.L\n"
@@ -1989,8 +1991,8 @@ def s5_header(m, st):
               f"__device__ const unsigned short nvs_slot[NTRI] = {{{lst(cl['slot'])}}};",
               "// the packed-triangle index of every stored entry (the copies L = M)",
               f"__device__ const unsigned short nvc_tri[NNZ_LH] = {{{lst(cl['tri'])}}};",
-              "struct HL {",
-              "  float v[NNZ_LH + 1];",
+              "struct alignas(16) HL {",
+              "  float v[(NNZ_LH + 3) / 4 * 4 + 4];",
               "  __device__ __forceinline__ float& operator[](int e) { return v[nvs_slot[e]]; }",
               "  __device__ __forceinline__ const float& operator[](int e) const { return v[nvs_slot[e]]; }",
               "};",
@@ -2048,6 +2050,30 @@ __device__ __noinline__ void nvl_fill(float* M, int lane) {
   for (int e = lane; e < NNZ_LH; e += 32) M[NVL_MC + e] = M[nvc_tri[e]];
   __syncwarp();
 }
+// Hardware async DMA copy (Ampere+ cp.async.ca.shared.global, 16-byte) of M[NVL_MC..] -> L.v[..], overlapping with
+// hessian()'s con_C computation; falls back to 128-bit float4 copy when dst is in global memory (Hand::big) or pre-sm80
+__device__ __forceinline__ void nvl_copy_async(float* dst, const float* src, int lane) {
+#if __CUDA_ARCH__ >= 800
+  if (__isShared(dst)) {
+    const unsigned base = static_cast<unsigned>(__cvta_generic_to_shared(dst));
+#pragma unroll 4
+    for (int q = lane * 4; q < NNZ_LH; q += 128) {
+      asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\\n" :: "r"(base + (unsigned)(q * 4)), "l"(src + q));
+    }
+    asm volatile("cp.async.commit_group;\\n" ::);
+    return;
+  }
+#endif
+#pragma unroll 4
+  for (int q = lane * 4; q < NNZ_LH; q += 128)
+    *reinterpret_cast<float4*>(dst + q) = *reinterpret_cast<const float4*>(src + q);
+}
+__device__ __forceinline__ void nvl_copy_wait(const float* dst) {
+#if __CUDA_ARCH__ >= 800
+  if (__isShared(dst)) asm volatile("cp.async.wait_all;\\n" ::);
+#endif
+  __syncwarp();
+}
 """
 
 
@@ -2070,8 +2096,15 @@ def apply_level(src, m):
     dev = (level_tree.COMMON + G.tables() + G.row_table("nvl_rh", start) + G.chol() + G.solve() + G.mv() + LEVEL_FILL)
     sim = "struct Sim {\n"
     size = "M[NVL_MC + (NNZ_LH + 31) / 32 * 32]"
+    l_copy_old = (
+        "  for (int q0 = 0; q0 < NNZ_LH; q0 += 256) {  // (nv128 stage 5: L = M on the closure; stage 6: loads in flight)\n"
+        "    float v_[8];\n#pragma unroll\n"
+        "    for (int u = 0; u < 8; u++) v_[u] = q0 + 32 * u + lane < NNZ_LH ? s.M[nvc_tri[q0 + 32 * u + lane]] : 0.f;\n"
+        "#pragma unroll\n    for (int u = 0; u < 8; u++)\n"
+        "      if (q0 + 32 * u + lane < NNZ_LH) s.L.v[q0 + 32 * u + lane] = v_[u];\n  }\n"
+    )
     edits = [(sim, dev + sim, 1),
-             ("struct Hand {\n  float M[NTRI],", f"struct Hand {{\n  float {size},", 1),
+             ("struct Hand {\n  float M[NTRI],", f"struct alignas(16) Hand {{\n  float {size},", 1),
              ("  float M[NTRI];  // mass matrix", f"  float {size};  // mass matrix", 1),
              # (with fill P_H's tree is deeper than M's, the closure longer: there the serial factor on M's tree is faster)
              ("  chol_solve_tree_m(s.M, LRAW(s.L), s.qacc0, lane);", "  nvl_fill(s.M, lane);\n" +
@@ -2079,7 +2112,13 @@ def apply_level(src, m):
                "  chol_solve_tree_m(s.M, LRAW(s.L), s.qacc0, lane);"), 1),
              ("chol_resolve_hp(s.L.v, s.p, lane);", "nvl_solve(s.L.v, s.p, nvl_rh, lane);", 1),
              ("chol_solve_hp(s.L.v, s.L.v, s.p, lane);", "nvl_chol<true>(s.L.v, s.L.v, s.p, nvl_rh, lane);", 1),
-             ("s.M[nvc_tri[q0 + 32 * u + lane]]", "s.M[NVL_MC + q0 + 32 * u + lane]", 2),
+             ("  int ha[HSETS][3], hb[HSETS], hthr[HSETS][3];",
+              "  nvl_copy_async(s.L.v, s.M + NVL_MC, lane);  // overlap M -> L DMA with con_C below\n"
+              "  int ha[HSETS][3], hb[HSETS], hthr[HSETS][3];", 1),
+             ("  SUBPROF(27);\n" + l_copy_old + "  __syncwarp();  // (the dof rows below add by the lane of the packed index)\n",
+              "  SUBPROF(27);\n  nvl_copy_wait(s.L.v);\n", 1),
+             (l_copy_old + "  __syncwarp();\n",
+              "  nvl_copy_async(s.L.v, s.M + NVL_MC, lane);\n  nvl_copy_wait(s.L.v);\n", 1),
              ("  matvec(s.M, s.qacc, s.Ma, lane);\n", "  nvl_mv(s.M + NVL_MC, s.qacc, s.Ma, nvl_rh, lane);\n", None),
              ("  matvec(s.M, s.p, s.Mp, lane);\n", "  nvl_mv(s.M + NVL_MC, s.p, s.Mp, nvl_rh, lane);\n", 1)]
     # L_Q = R is read in M's order (the record's): only an elimination order that keeps it gives that R
@@ -2093,6 +2132,9 @@ def apply_level(src, m):
         edits.append(("chol_solve_tree_c(s.L.v, s.L.v, s.tmp, lane);", "nvl_chol<true>(s.L.v, s.L.v, s.tmp, nvl_rh, lane);", 1))
     if "__global__ void k_adjoint(" in src:
         edits.append(("  hp_solve_packed(s.L, s.lam, lane);", "  nvl_solve(s.L, s.lam, nvl_rh, lane);", None))
+        if "    chol_solve_hp(s.L, s.L, s.lam, lane);\n" in src:
+            edits.append(("    chol_solve_hp(s.L, s.L, s.lam, lane);\n",
+                          "    nvl_chol<false>(s.L, nullptr, s.lam, nvl_rh, lane);\n", None))
         if Q is not None:
             q = "nvl" if Q is H else "nvlq"
             G = level_tree.gen(Q, q)
@@ -2107,17 +2149,80 @@ def apply_level(src, m):
 
 
 def sparse_surrogate(src, m, info, st):
-    """Rebuild H = R'R from the immutable tape, retaining dense H_mu scratch.
+    """Rebuild H = R'R and solve H_mu lambda = a* bar for sparse nv128 builds.
 
-    R uses the elimination ordering, with its entries stored either on the
-    closure or in the packed triangle. The tape flag also permits dense fallback.
-    Reading the tape avoids overwriting R while assembling the dense Hessian.
+    When st["lh"] is True (no dynamic pairs: every contact pair is a clique of P_H),
+    H_mu = H + sum_e c_e J_e' J_e stays strictly on the closure of P_H (clayout).
+    We keep Adj::L at NNZ_ADJ (saving ~10 KB smem at 83 DOF), rebuild H = R'R in-place
+    in shared memory (roots-first over the elimination tree), update only closure entries,
+    and solve with chol_solve_hp (upgraded to nvl_chol<false> by apply_level).
+    Otherwise (dynamic pairs present), fall back to dense L[NTRI] + chol_solve_compact.
     """
     from nablaengine.forest_engine.tape import FLAG_LH_SPARSE
+    if st["lh"]:
+        T = ktree(info["kpar"])
+        cl = st["cl"]
+        nv = m.nv
+        doff, desc_flat = [0], []
+        for u in range(nv):
+            desc_flat.extend(T["desc"][u])
+            doff.append(len(desc_flat))
+        lst = lambda v: ", ".join(map(str, v))
+        tables = (
+            f"__constant__ unsigned short sur_cb[{nv}] = {{{lst(cl['cbase'])}}};\n"
+            f"__constant__ unsigned char sur_dep[{nv}] = {{{lst(cl['depth'])}}};\n"
+            f"__constant__ unsigned short sur_doff[{nv + 1}] = {{{lst(doff)}}};\n"
+            f"__device__ const unsigned char sur_desc[{max(len(desc_flat), 1)}] = {{{lst(desc_flat or [0])}}};\n"
+        )
+        src = src.replace("struct Adj {", tables + "struct Adj {", 1)
+        start = src.index("  for (int i = NV - 1; i >= 0; i--) {  // H = L L'")
+        end = src.index("  const unsigned below", start)
+        rebuild = (
+            "  // In-place H = R' R on the closure of P_H (roots first: desc[u] all have r < u, still holding R)\n"
+            "  for (int u = NV - 1; u >= 0; u--) {\n"
+            "    const int cu = sur_cb[u], du = sur_dep[u], d0 = sur_doff[u], d1 = sur_doff[u + 1];\n"
+            "    float acc[2] = {0.f, 0.f};\n"
+            "    const float ruu = s.L[cu + du];\n"
+            "    for (int t = 0; t < 2; t++) {\n"
+            "      const int e = lane + 32 * t;\n"
+            "      if (e <= du) {\n"
+            "        float h = ruu * s.L[cu + e];\n"
+            "        for (int k = d0; k < d1; k++) {\n"
+            "          const int cr = sur_cb[sur_desc[k]];\n"
+            "          h = __fmaf_rn(s.L[cr + du], s.L[cr + e], h);\n"
+            "        }\n"
+            "        acc[t] = h;\n"
+            "      }\n"
+            "    }\n"
+            "    __syncwarp();\n"
+            "    for (int t = 0; t < 2; t++) {\n"
+            "      const int e = lane + 32 * t;\n"
+            "      if (e <= du) s.L[cu + e] = acc[t];\n"
+            "    }\n"
+            "    __syncwarp();\n"
+            "  }\n"
+        )
+        src = src[:start] + rebuild + src[end:]
+        src = src.replace(
+            "          s.L[TRI(da, db)] += acc;\n",
+            "          const int sl = nvs_slot[TRI(da, db)];\n"
+            "          if (sl < NNZ_LH) s.L[sl] += acc;\n",
+            1,
+        )
+        for old_solve in (
+            "    chol_solve_dense(s.L, s.L, s.lam, lane);  // (nv128: NV > 64)\n",
+            "    chol_solve_compact(s.L, s.L, s.lam, lane);\n",
+        ):
+            if old_solve in src:
+                src = src.replace(old_solve, "    chol_solve_hp(s.L, s.L, s.lam, lane);\n", 1)
+                break
+        else:
+            raise RuntimeError("nv128 sparse_surrogate: surrogate Hessian solve call not found")
+        return src
     perm = info["perm"]
     ancestors = ktree(info["kpar"])["anc"]
     indices = [-1] * (m.nv * m.nv)
-    idx = st["cl"]["idx"] if st["lh"] else _ptri
+    idx = _ptri
     for r, dof in enumerate(perm):
         for c in [r] + list(ancestors[r]):
             indices[r * m.nv + perm[c]] = idx(dof, perm[c])

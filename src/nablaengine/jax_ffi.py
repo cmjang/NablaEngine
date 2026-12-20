@@ -1237,8 +1237,9 @@ def library_sources(m, foot_pairs, forward_unit=False, target=None, terrain=None
     if E.forest and latency_mode():
         defines[f"{fp}.cu"] += ["-DDK_PRE2W=1"] + (["-DCV_DEFER=0"] if E.step.has_defer(m) else [])
     # two warps in k_adjoint: not where warp 0 needs warp 1's poses before its solves (the contact output's cotangents in
-    # lambda, the surrogate's Hessian) nor where the substep loop moves the terrain's objects without a block barrier
-    solo = surrogate or contact_grad or getattr(terrain, "object_velocity", False)
+    # lambda) nor where the substep loop moves the terrain's objects without a block barrier (surrogate syncs inside
+    # adj_solves when cone_mu > 0)
+    solo = contact_grad or getattr(terrain, "object_velocity", False)
     if E.forest and not solo and (latency_mode() or (
             not (sleeping or islands) and _load("nablaengine.forest_engine", FOREST, "nv128").adj_two_warps(m))):
         for u in units:

@@ -288,29 +288,45 @@ class _Gen:
             e = f"({Q[a]} ? {f(a)} : {e})"
         return e
 
-    def bfly(self, d):
-        """t := its sum over the lane's block at level d."""
-        return " ".join(f"t += __shfl_xor_sync(0xffffffffu, t, {o});" if on is None else
-                        f"{{ const float u_ = __shfl_xor_sync(0xffffffffu, t, {o}); if ((g{d // 10} >> {3 * (d % 10)} & 7u) >= {o.bit_length()}u) t += u_; }}"
+    def bfly(self, d, var="t"):
+        """var := its sum over the lane's block at level d."""
+        return " ".join(f"{var} += __shfl_xor_sync(0xffffffffu, {var}, {o});" if on is None else
+                        f"{{ const float u_ = __shfl_xor_sync(0xffffffffu, {var}, {o}); if ((g{d // 10} >> {3 * (d % 10)} & 7u) >= {o.bit_length()}u) {var} += u_; }}"
                         for o, on in self.P["block"][d])
 
-    def cell_loads(self, A, b):
+    def bfly_batch(self, d, vars_):
+        """Interleave butterfly steps across independent accumulators vars_ to hide __shfl_xor_sync latency."""
+        out = []
+        for o, on in self.P["block"][d]:
+            if on is None:
+                for v in vars_:
+                    out.append(f"{v} += __shfl_xor_sync(0xffffffffu, {v}, {o});")
+            else:
+                out.append(f"{{ const bool ok_ = (g{d // 10} >> {3 * (d % 10)} & 7u) >= {o.bit_length()}u;")
+                for v in vars_:
+                    out.append(f"  const float u_{v} = __shfl_xor_sync(0xffffffffu, {v}, {o}); if (ok_) {v} += u_{v};")
+                out.append("}")
+        return " ".join(out)
+
+    def cell_loads(self, A, b, atab=None):
         P, o = self.P, []
         for a in range(P["S"]):
             o.append(f"  const int r{a} = row[{32 * a} + lane];")
         for a in range(P["S"]):
+            idx = f"{atab}[r{a} + j]" if atab else f"r{a} + j"
             o += [f"  float a{a}[{self.width[a]}], y{a} = d{a} >= 0 ? {b}[p{a}] : 0.f;", "#pragma unroll",
-                  f"  for (int j = 0; j < {self.width[a]}; j++) a{a}[j] = j <= d{a} ? {A}[r{a} + j] : 0.f;"]
+                  f"  for (int j = 0; j < {self.width[a]}; j++) a{a}[j] = j <= d{a} ? {A}[{idx}] : 0.f;"]
         return o
 
-    def chol(self):
+    def chol(self, name=None, atab=None):
         P, S, D = self.P, range(self.P["S"]), self.P["D"]
+        fn = name or f"{self.pfx}_chol"
         o = [f"// A = R' R and b := A^-1 b (A, L: rows on one layout, row: its row starts; A == L allowed; STORE false: L untouched)",
              "template <bool STORE>",
-             f"__device__ __noinline__ void {self.pfx}_chol(const float* A, float* L, float* b, const unsigned short* row, int lane) {{",
+             f"__device__ __noinline__ void {fn}(const float* A, float* L, float* b, const unsigned short* row, int lane) {{",
              "  __syncwarp();"]
         n = len(o)
-        o += self.cell_loads("A", "b")
+        o += self.cell_loads("A", "b", atab=atab)
         o.append("  float " + ", ".join(f"i{a} = 1.f" for a in S) + ";  // 1 / R_pp")
         o.append("  __syncwarp();")
         for kind in "SRL":
@@ -351,15 +367,33 @@ class _Gen:
         f, o = self.bfly(d), [f"  {{  // level {d}: sums over the subtrees", "    float inv, t, x;"]
         for a in C:
             o.append(f"    const float c{a} = ll{a} > {d} ? a{a}[{d}] : 0.f;")
-        for j in list(range(d, -1, -1)) + [-1]:
+        def dot_expr(j):
             v = (lambda a: f"a{a}[{j}]") if j >= 0 else (lambda a: f"y{a}")
             e = ""
             for a in C:
                 e = f"__fmaf_rn(c{a}, {v(a)}, {e})" if e else f"c{a} * {v(a)}"
-            o.append(f"    t = {e}; {f} x = {self.sel(Q, v)} - t;")
-            if j == d:
-                o.append("    x = fmaxf(x, 1e-30f); inv = nvl_rsqrt(x);" + "".join(f" if {t} i{a} = inv;" for a, t in Q.items()))
-            o.append("    x *= inv;" + "".join(f" if {t} {v(a)} = x;" for a, t in Q.items()))
+            return v, e
+        # Pivot diagonal j = d first (computes inv = 1 / R_dd)
+        v, e = dot_expr(d)
+        o.append(f"    t = {e}; {f} x = {self.sel(Q, v)} - t;")
+        o.append("    x = fmaxf(x, 1e-30f); inv = nvl_rsqrt(x);" + "".join(f" if {t} i{a} = inv;" for a, t in Q.items()))
+        o.append("    x *= inv;" + "".join(f" if {t} {v(a)} = x;" for a, t in Q.items()))
+        # Remaining j = d-1 .. 0 and rhs (-1) are independent: batch 4 at a time to hide __shfl_xor_sync latency
+        rest = list(range(d - 1, -1, -1)) + [-1]
+        for k in range(0, len(rest), 4):
+            grp = rest[k:k + 4]
+            if len(grp) == 1:
+                v, e = dot_expr(grp[0])
+                o.append(f"    t = {e}; {f} x = ({self.sel(Q, v)} - t) * inv;" + "".join(f" if {t} {v(a)} = x;" for a, t in Q.items()))
+            else:
+                vs = [f"t{u}" for u in range(len(grp))]
+                inits = [f"float {vs[u]} = {dot_expr(j)[1]};" for u, j in enumerate(grp)]
+                o.append("    { " + " ".join(inits))
+                o.append("      " + self.bfly_batch(d, vs))
+                for u, j in enumerate(grp):
+                    v, _ = dot_expr(j)
+                    o.append(f"      x = ({self.sel(Q, v)} - {vs[u]}) * inv;" + "".join(f" if {t} {v(a)} = x;" for a, t in Q.items()))
+                o.append("    }")
         return o + ["  }"]
 
     def _phases(self, down):
@@ -463,3 +497,129 @@ __device__ __forceinline__ float nvl_rsqrt(float x) {  // x > 0 (the pivots: at 
 
 def gen(P, pfx):
     return _Gen(P, pfx)
+
+
+def apply_small(src, m):
+    """Level-scheduled tree Cholesky + solves for <= 64 DOF models whose tree plan() places (e.g. 49-DOF G1+hands)
+    and whose Hessian keeps M's tree pattern (tree_chol.hessian_ok). Reads A directly from the packed lower triangle
+    (no Sim/Hand/tape layout changes), stores R in tlayout inside L[0..NNZ-1], enables Newton factor reuse via
+    nvl_solve, and cuts adjoint tape reads to NNZ words. No-op for models plan() rejects (e.g. 35-DOF G1)."""
+    import os
+    import mujoco
+    from nablaengine.forest_engine import nv128, tree_chol
+    if (m.nv > 64 or not nv128.level_mode() or tree_chol.mode() != "0"
+            or os.environ.get("DK_FOREST_CHOL_BLK", "0").strip() not in ("", "0")
+            or int(m.opt.cone) != int(mujoco.mjtCone.mjCONE_PYRAMIDAL)
+            or not nv128.tree_ok(m) or not tree_chol.hessian_ok(m)):
+        return src
+    par = [int(p) for p in m.dof_parentid]
+    P = plan(par)
+    if P is None:
+        return src
+    tl = nv128.tlayout(par)
+    nnz = tl["nnz"]
+    G = gen(P, "nvl")
+    lst = lambda v: ", ".join(map(str, v))
+    has_sur = "adj_sur_hessian(" in src
+    dev = (
+        COMMON
+        + f"#define NNZ_NVL {nnz}\n"
+        + f"__device__ const unsigned short nvl_tri[{nnz}] = {{{lst(tl['tri'])}}};\n"
+        + G.tables()
+        + G.row_table("nvl_rh", tl["tbase"])
+        + G.chol(name="nvl_chol_tri", atab="nvl_tri")
+        + (G.chol(name="nvl_chol") if has_sur else "")
+        + G.solve()
+    )
+    if "__global__ void k_adjoint(" in src:
+        dev += nv128.tri_mul_rtr_t(par)
+    edits = [
+        ("struct Sim {\n", dev + "struct Sim {\n", 1),
+        ("  CHOL_M_SOLVE(s.M, s.L, s.qacc0, lane, s.cbuf);\n",
+         "  nvl_chol_tri<false>(s.M, nullptr, s.qacc0, nvl_rh, lane);\n", 1),
+        ("  CHOL_M_SOLVE(s.L, s.L, s.tmp, lane, s.cbuf);\n",
+         "  nvl_chol_tri<true>(s.L, s.L, s.tmp, nvl_rh, lane);\n", 1),
+        ("      CHOL_H_SOLVE(s.L, s.L, s.p, lane, s.cbuf);\n",
+         "      nvl_chol_tri<true>(s.L, s.L, s.p, nvl_rh, lane);\n", 1),
+        (tree_chol.ANCHOR_REUSE,
+         tree_chol.ANCHOR_REUSE.replace(
+             "#if NEWTON_REUSE || NEWTON_REUSE_WIDE\n",
+             "#ifndef NEWTON_REUSE_NVL\n#define NEWTON_REUSE_NVL 1\n#endif\n#if NEWTON_REUSE_NVL\n",
+         ).replace("chol_resolve(s.L, s.p, lane, s.cbuf);", "nvl_solve(s.L, s.p, nvl_rh, lane);"), 1),
+    ]
+    if "__global__ void k_adjoint(" in src:
+        edits += [
+            ("  for (int e = lane; e < NTRI; e += 32) s.L[e] = __ldcs(rec + OFF_LQ + e);\n",
+             "  for (int e = lane; e < NNZ_NVL; e += 32) s.L[e] = __ldcs(rec + OFF_LQ + e);\n", 1),
+            ("  for (int e = lane; e < NTRI; e += 32) s.L[e] = __ldcs(rec + OFF_LH + e);\n",
+             "  for (int e = lane; e < NNZ_NVL; e += 32) s.L[e] = __ldcs(rec + OFF_LH + e);\n", 1),
+            ("  tri_solve_packed(s.L, s.y, lane);\n",
+             "  nvl_solve(s.L, s.y, nvl_rh, lane);\n", 1),
+            ("  tri_solve_packed(s.L, s.lam, lane);\n",
+             "  nvl_solve(s.L, s.lam, nvl_rh, lane);\n", 1),
+        ]
+    for a, b, n in edits:
+        if src.count(a) != n:
+            raise RuntimeError(f"level_tree.apply_small: {a[:60]!r} found {src.count(a)} times, expected {n}")
+        src = src.replace(a, b)
+    if "__global__ void k_adjoint(" in src:
+        src = src.replace("tri_mul_llt(s.L, ", "tri_mul_rtr(s.L, ")
+    if has_sur:
+        T = nv128.tree(par)
+        nv = m.nv
+        slot = [nnz] * (nv * (nv + 1) // 2)
+        for q, e in enumerate(tl["tri"]):
+            slot[e] = q
+        doff, desc_flat = [0], []
+        for u in range(nv):
+            desc_flat.extend(T["desc"][u])
+            doff.append(len(desc_flat))
+        tables = (
+            f"__device__ const unsigned short nvs_slot[NTRI] = {{{lst(slot)}}};\n"
+            f"__constant__ unsigned short sur_cb[{nv}] = {{{lst(tl['tbase'])}}};\n"
+            f"__constant__ unsigned char sur_dep[{nv}] = {{{lst(tl['depth'])}}};\n"
+            f"__constant__ unsigned short sur_doff[{nv + 1}] = {{{lst(doff)}}};\n"
+            f"__device__ const unsigned char sur_desc[{max(len(desc_flat), 1)}] = {{{lst(desc_flat or [0])}}};\n"
+        )
+        src = src.replace("struct Adj {", tables + "struct Adj {", 1)
+        start = src.index("  for (int i = NV - 1; i >= 0; i--) {  // H = L L'")
+        end = src.index("  const unsigned below", start)
+        # In M's dof tree par[i] < i, every descendant r of u has r > u, so roots-first is u = 0 .. NV - 1
+        rebuild = (
+            "  // In-place H = R' R on M's tree pattern (roots first: desc[u] all have r > u, still holding R)\n"
+            "  for (int u = 0; u < NV; u++) {\n"
+            "    const int cu = sur_cb[u], du = sur_dep[u], d0 = sur_doff[u], d1 = sur_doff[u + 1];\n"
+            "    float acc[2] = {0.f, 0.f};\n"
+            "    const float ruu = s.L[cu + du];\n"
+            "    for (int t = 0; t < 2; t++) {\n"
+            "      const int e = lane + 32 * t;\n"
+            "      if (e <= du) {\n"
+            "        float h = ruu * s.L[cu + e];\n"
+            "        for (int k = d0; k < d1; k++) {\n"
+            "          const int cr = sur_cb[sur_desc[k]];\n"
+            "          h = __fmaf_rn(s.L[cr + du], s.L[cr + e], h);\n"
+            "        }\n"
+            "        acc[t] = h;\n"
+            "      }\n"
+            "    }\n"
+            "    __syncwarp();\n"
+            "    for (int t = 0; t < 2; t++) {\n"
+            "      const int e = lane + 32 * t;\n"
+            "      if (e <= du) s.L[cu + e] = acc[t];\n"
+            "    }\n"
+            "    __syncwarp();\n"
+            "  }\n"
+        )
+        src = src[:start] + rebuild + src[end:]
+        src = src.replace(
+            "          s.L[TRI(da, db)] += acc;\n",
+            "          const int sl = nvs_slot[TRI(da, db)];\n"
+            "          if (sl < NNZ_NVL) s.L[sl] += acc;\n",
+            1,
+        )
+        src = src.replace(
+            "    chol_solve_compact(s.L, s.L, s.lam, lane);\n",
+            "    nvl_chol<false>(s.L, nullptr, s.lam, nvl_rh, lane);\n",
+            1,
+        )
+    return src
