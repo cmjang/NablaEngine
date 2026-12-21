@@ -107,52 +107,58 @@ def core_text():
 
 MESH_SUPPORT = r"""#if CY_HAS_MESH
   if (g.type == 6) {  // mesh (g1_engine.cylccd: MuJoCo Warp 3.17's support; g.mesh: the packed tables' mesh)
-    const int va = c_mvadr[g.mesh], vn = c_mvnum[g.mesh], ga = c_mgadr[g.mesh];
+    const int va = __ldg(c_mvadr + g.mesh), vn = __ldg(c_mvnum + g.mesh), ga = __ldg(c_mgadr + g.mesh);
     float max_dist = CV_FLOAT_MIN;
     f3 pt = mk3(0.f, 0.f, 0.f);
     if (ga == -1 || vn < 10) {
       if (g.index > -1) {  // (the cached index is global here, as MuJoCo Warp's)
         sp.cached = g.index;
-        pt = mk3(c_mvert[3 * g.index], c_mvert[3 * g.index + 1], c_mvert[3 * g.index + 2]);
+        const flt* v0 = c_mvert + 3 * g.index;
+        pt = mk3(__ldg(v0), __ldg(v0 + 1), __ldg(v0 + 2));
         max_dist = dt3(pt, ld);
       }
       for (int i = 0; i < vn; i++) {
-        f3 v = mk3(c_mvert[3 * (va + i)], c_mvert[3 * (va + i) + 1], c_mvert[3 * (va + i) + 2]);
+        const flt* vp = c_mvert + 3 * (va + i);
+        f3 v = mk3(__ldg(vp), __ldg(vp + 1), __ldg(vp + 2));
         float d = dt3(v, ld);
         if (d > max_dist) { max_dist = d; pt = v; sp.cached = va + i; }
       }
       sp.vidx = sp.cached - va;
     } else {
       const int* gr = c_mgraph + ga;
-      const int numvert = gr[0], vert_edgeadr = 2, vert_globalid = 2 + numvert, edge_localid = 2 + 2 * numvert;
+      const int numvert = __ldg(gr), vert_edgeadr = 2, vert_globalid = 2 + numvert, edge_localid = 2 + 2 * numvert;
       // MuJoCo C 3.17's start (forest_engine.convex: the grid cell's extreme vertex, or the cached one if as far)
       const int cx = (ld.x > 0.4f) - (ld.x < -0.4f) + 1, cy = (ld.y > 0.4f) - (ld.y < -0.4f) + 1,
                 cz = (ld.z > 0.4f) - (ld.z < -0.4f) + 1;
-      const int seed = c_mextrema[27 * g.mesh + cx * 9 + cy * 3 + cz];
+      const int seed = __ldg(c_mextrema + 27 * g.mesh + cx * 9 + cy * 3 + cz);
       int prev = -1, imax = seed;
-      int q = va + gr[vert_globalid + seed];
+      int q = va + __ldg(gr + vert_globalid + seed);
+      const flt* vs = c_mvert + 3 * q;
+      pt = mk3(__ldg(vs), __ldg(vs + 1), __ldg(vs + 2));
+      max_dist = dt3(ld, pt);
       if (g.index > -1) {
-        const int qc = va + gr[vert_globalid + g.index];
-        if (!(dt3(ld, mk3(c_mvert[3 * q], c_mvert[3 * q + 1], c_mvert[3 * q + 2]))
-              > dt3(ld, mk3(c_mvert[3 * qc], c_mvert[3 * qc + 1], c_mvert[3 * qc + 2])))) { imax = g.index; q = qc; }
+        const int qc = va + __ldg(gr + vert_globalid + g.index);
+        const flt* vc = c_mvert + 3 * qc;
+        f3 ptc = mk3(__ldg(vc), __ldg(vc + 1), __ldg(vc + 2));
+        float dc = dt3(ld, ptc);
+        if (!(max_dist > dc)) { imax = g.index; pt = ptc; max_dist = dc; }
       }
-      max_dist = dt3(ld, mk3(c_mvert[3 * q], c_mvert[3 * q + 1], c_mvert[3 * q + 2]));
       while (imax != prev) {  // hill-climb until no change
         prev = imax;
-        int i = gr[vert_edgeadr + imax];
-        int subidx = gr[edge_localid + i];
+        int i = __ldg(gr + vert_edgeadr + imax);
+        int subidx = __ldg(gr + edge_localid + i);
         while (subidx >= 0) {
-          q = va + gr[vert_globalid + subidx];
-          float d = dt3(ld, mk3(c_mvert[3 * q], c_mvert[3 * q + 1], c_mvert[3 * q + 2]));
-          if (d > max_dist) { imax = subidx; max_dist = d; }
+          q = va + __ldg(gr + vert_globalid + subidx);
+          const flt* vp = c_mvert + 3 * q;
+          f3 v = mk3(__ldg(vp), __ldg(vp + 1), __ldg(vp + 2));
+          float d = dt3(ld, v);
+          if (d > max_dist) { imax = subidx; max_dist = d; pt = v; }
           i++;
-          subidx = gr[edge_localid + i];
+          subidx = __ldg(gr + edge_localid + i);
         }
       }
       sp.cached = imax;
-      sp.vidx = gr[vert_globalid + imax];
-      q = va + sp.vidx;
-      pt = mk3(c_mvert[3 * q], c_mvert[3 * q + 1], c_mvert[3 * q + 2]);
+      sp.vidx = __ldg(gr + vert_globalid + imax);
     }
     sp.point = rmul(g.R, pt) + g.pos;
     return sp;

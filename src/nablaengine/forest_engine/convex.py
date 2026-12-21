@@ -122,7 +122,7 @@ __device__ __forceinline__ f3 mvert(int mesh, int i) {
   return mk3(__ldg(v), __ldg(v + 1), __ldg(v + 2));
 }
 #ifndef CV_EXHAUSTIVE
-#define CV_EXHAUSTIVE 1  // 1: the support by exhaustive search over the vertices (MuJoCo Warp: below 10 vertices)
+#define CV_EXHAUSTIVE 0  // 0: MuJoCo C hill-climbing with 3x3x3 extrema seeds for >=10 verts (1: exhaustive fallback)
 #endif
 
 // support point of a geom in direction dir (MuJoCo Warp's support)
@@ -159,32 +159,38 @@ __device__ SupportPoint cv_support(const CGeom& g, f3 dir) {
     sp.vidx = sp.cached;
   } else {
     const int* gr = c_mgraph + ga;
-    const int numvert = gr[0], vert_edgeadr = 2, vert_globalid = 2 + numvert, edge_localid = 2 + 2 * numvert;
+    const int numvert = __ldg(gr), vert_edgeadr = 2, vert_globalid = 2 + numvert, edge_localid = 2 + 2 * numvert;
     // the start of MuJoCo C 3.17 (mjc_hillclimbSupport): the extreme vertex of the direction's 3x3x3 grid cell, or the
     // cached vertex when that is at least as far (MuJoCo Warp starts at the cached vertex or vertex 0). On a face
     // normal to the direction its vertices tie, and the start decides which one the climb ends on
     const int cx = (ld.x > 0.4f) - (ld.x < -0.4f) + 1, cy = (ld.y > 0.4f) - (ld.y < -0.4f) + 1,
               cz = (ld.z > 0.4f) - (ld.z < -0.4f) + 1;
-    const int seed = c_mextrema[27 * g.mesh + cx * 9 + cy * 3 + cz];
+    const int seed = __ldg(c_mextrema + 27 * g.mesh + cx * 9 + cy * 3 + cz);
     int prev = -1, imax = seed;
-    if (g.index > -1 && !(dt3(ld, mvert(g.mesh, gr[vert_globalid + seed]))
-                          > dt3(ld, mvert(g.mesh, gr[vert_globalid + g.index])))) imax = g.index;
-    max_dist = dt3(ld, mvert(g.mesh, gr[vert_globalid + imax]));
+    int vbest = __ldg(gr + vert_globalid + seed);
+    pt = mvert(g.mesh, vbest);
+    max_dist = dt3(ld, pt);
+    if (g.index > -1) {
+      int vc = __ldg(gr + vert_globalid + g.index);
+      f3 ptc = mvert(g.mesh, vc);
+      float dc = dt3(ld, ptc);
+      if (!(max_dist > dc)) { imax = g.index; vbest = vc; pt = ptc; max_dist = dc; }
+    }
     while (imax != prev) {  // hill-climb until no change
       prev = imax;
-      int i = gr[vert_edgeadr + imax];
-      int subidx = gr[edge_localid + i];
+      int i = __ldg(gr + vert_edgeadr + imax);
+      int subidx = __ldg(gr + edge_localid + i);
       while (subidx >= 0) {
-        int idx = gr[vert_globalid + subidx];
-        float d = dt3(ld, mvert(g.mesh, idx));
-        if (d > max_dist) { imax = subidx; max_dist = d; }
+        int idx = __ldg(gr + vert_globalid + subidx);
+        f3 v = mvert(g.mesh, idx);
+        float d = dt3(ld, v);
+        if (d > max_dist) { imax = subidx; vbest = idx; pt = v; max_dist = d; }
         i++;
-        subidx = gr[edge_localid + i];
+        subidx = __ldg(gr + edge_localid + i);
       }
     }
     sp.cached = imax;
-    sp.vidx = gr[vert_globalid + imax];
-    pt = mvert(g.mesh, sp.vidx);
+    sp.vidx = vbest;
   }
   sp.point = rmul(g.R, pt) + g.pos;
   return sp;

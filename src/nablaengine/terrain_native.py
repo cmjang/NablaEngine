@@ -356,6 +356,21 @@ __device__ void terrain_round(S& s, int pair, int g, int e) {
       for(int k=0;k<3;k++) x[k]=fmaxf(0.f,x[k]-c_gsize[3*g+1]*fabsf(u[k]));
       bound=c_gsize[3*g]+pad;
       if(dot3(x,x)>bound*bound) return;
+    } else if(c_gtype[g]==3) {
+      // Tight separating-axis test of the oriented box against the hull's local AABB.
+      float Rb[9];
+      quat2mat(s.gq[g], Rb);
+      const float* sz = c_gsize + 3 * g;
+#pragma unroll
+      for(int k=0;k<3;k++) {
+        float ex = 0.f;
+#pragma unroll
+        for(int j=0;j<3;j++) {
+          const float rkj = b[3+k]*Rb[j] + b[6+k]*Rb[3+j] + b[9+k]*Rb[6+j];
+          ex += fabsf(rkj) * sz[j];
+        }
+        if(x[k] > ex + pad) return;
+      }
     }
   }
   // Distance to the finite cylinder or capsule core in its local frame.
@@ -391,7 +406,7 @@ __device__ void terrain_round(S& s, int pair, int g, int e) {
   if(o.unsupported) atomicOr(&s.unsupported,o.unsupported);
 }
 // Exact ray intersections: lateral quadratic, then flat caps or spherical ends.
-__device__ float terrain_round_ray(int e, const float* p, const float* v, float* normal) {
+__device__ float terrain_round_ray(int e, const float* p, const float* v, float* normal, float tmax=1e30f) {
   int tt; const float* b=terrain_round_row(e,&tt);
   float delta[3], x[3], d[3], bn[3]={0,0,0}, best=-1.f;
   for(int k=0;k<3;k++) delta[k]=p[k]-b[k];
@@ -401,7 +416,7 @@ __device__ float terrain_round_ray(int e, const float* p, const float* v, float*
     // Parallel rays inside a slab leave its interval unconstrained.
     int mi=terrain_mesh_index(e,b);
     const float* box=g_ter.grid+13+int(g_ter.grid[12])+6*mi;
-    float near_t=0.f, far_t=1e30f;
+    float near_t=0.f, far_t=tmax;
     #pragma unroll
     for(int k=0;k<3;k++) {
       float pad=1e-5f*(1.f+fabsf(x[k])+g_ter.grid[13+mi]);
@@ -409,23 +424,24 @@ __device__ float terrain_round_ray(int e, const float* p, const float* v, float*
       if(d[k]==0.f) {
         if(a>0.f || z<0.f) return -1.f;
       } else {
-        float t0=a/d[k], t1=z/d[k];
+        float inv=1.f/d[k], t0=a*inv, t1=z*inv;
         near_t=fmaxf(near_t,fminf(t0,t1));
         far_t=fminf(far_t,fmaxf(t0,t1));
       }
     }
     if(near_t>far_t) return -1.f;
-    // Clip the ray to the outward half-spaces of the collision hull.
-    int m=g_ter.c_gmesh[mi], pa=g_ter.c_mpadr[m];
-    float lo=-1e30f, hi=1e30f;
+    // Clip the ray to the outward half-spaces of the collision hull (clamped by tmax).
+    const int m=__ldg(g_ter.c_gmesh+mi), pa=__ldg(g_ter.c_mpadr+m), np=__ldg(g_ter.c_mpnum+m), va=__ldg(g_ter.c_mvadr+m);
+    float lo=-1e30f, hi=tmax;
     int enter=-1, leave=-1;
-    for(int i=pa; i<pa+g_ter.c_mpnum[m]; i++) {
-      const float* n=g_ter.c_mpnorm+3*i;
-      int vi=g_ter.c_mvadr[m]+g_ter.c_mpvert[g_ter.c_mpvadr[i]];
-      const float* a=g_ter.c_mvert+3*vi;
-      float gap=dot3(n,a)-dot3(n,x), den=dot3(n,d);
+    for(int i=pa; i<pa+np; i++) {
+      const float nx=__ldg(g_ter.c_mpnorm+3*i), ny=__ldg(g_ter.c_mpnorm+3*i+1), nz=__ldg(g_ter.c_mpnorm+3*i+2);
+      const int vi=va+__ldg(g_ter.c_mpvert+__ldg(g_ter.c_mpvadr+i));
+      const float ax=__ldg(g_ter.c_mvert+3*vi), ay=__ldg(g_ter.c_mvert+3*vi+1), az=__ldg(g_ter.c_mvert+3*vi+2);
+      const float gap=(nx*ax+ny*ay+nz*az)-(nx*x[0]+ny*x[1]+nz*x[2]);
+      const float den=nx*d[0]+ny*d[1]+nz*d[2];
       if(fabsf(den)<1e-15f) { if(gap<0.f) return -1.f; continue; }
-      float t=gap/den;
+      const float t=gap/den;
       if(den<0.f && t>lo) {lo=t;enter=i;}
       if(den>0.f && t<hi) {hi=t;leave=i;}
       if(lo>hi) return -1.f;
@@ -1060,7 +1076,7 @@ def sensor_rays():
     body = body.replace("int mi=terrain_mesh_index(e,b);", "")
     return rows + """
 __device__ __noinline__ float shape_ray(const Scene& g_ter, int tt, const float* b, int mi,
-                                       const float* p, const float* v, float* normal) {
+                                       const float* p, const float* v, float* normal, float tmax=1e30f) {
   if (tt == 6 && (!g_ter.grid || mi < 0 || mi >= int(g_ter.grid[12]))) return -1.f;
   float ell[15];
   if (tt == 7 && b[13] < 0.f) {

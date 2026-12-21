@@ -381,7 +381,8 @@ __device__ void cast_terrain(const Scene& S, const float* p, const float* v, flo
         int tt;
         const float* row = terrain_round_row(S, e, &tt);
         int mi = tt == 6 ? int((row - S.meshes)/19) : -1;
-        d = shape_ray(S, tt, row, mi, p, v, nn);
+        const float tmax = *best >= 0.f ? *best : maxd;
+        d = shape_ray(S, tt, row, mi, p, v, nn, tmax);
         take(d, ID_SHAPE + e, nn, best, bid, bn);
       } else {
         const int j = e - nbox;
@@ -578,7 +579,7 @@ __global__ void __launch_bounds__(RAY_BLOCK, STATIC_MINB) k_rays_static(Scene S,
     const int tt = terrain_object_type(b);
     const float tmax = best >= 0.f ? best : maxd;
     float d = tt == 3 ? tr_box_fast(b, b + 3, b + 12, p, v, tmax, nn)
-                      : shape_ray(T, tt, b, tt == 6 ? int(b[13]) : -1, p, v, nn);
+                      : shape_ray(T, tt, b, tt == 6 ? int(b[13]) : -1, p, v, nn, tmax);
     take(d, ID_OBJECT + k, nn, &best, &bid, bn);
   }
   if (best > maxd) { best = -1.f; bid = -1; }
