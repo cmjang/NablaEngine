@@ -22,6 +22,10 @@ def bvh(tris, sah=True):
     """(node bounds (n, 6) lo / hi, node ints (n, 2), triangle order): ints (left, right) for an inner node, (-(first) - 1,
     count) for a leaf over tris[order[first:first + count]]; node 0 is the root. sah: a binned surface-area heuristic
     split (SAH_BINS bins on the longest centroid axis), else the median."""
+    # Root at depth zero, one pending sibling per level plus the current node.
+    max_depth = 31
+    if len(tris) > LEAF << max_depth:
+        raise ValueError("Mesh exceeds the 32-entry traversal stack capacity")
     t3 = tris.reshape(-1, 3, 3)
     cen, lo_t, hi_t = t3.mean(1), t3.min(1), t3.max(1)
     order = np.arange(len(tris))
@@ -42,7 +46,7 @@ def bvh(tris, sah=True):
         cmin, cmax = c.min(0), c.max(0)
         ax = int(np.argmax(cmax - cmin))
         mid = (e - s) // 2
-        if sah and depth < 26 and cmax[ax] > cmin[ax]:
+        if sah and cmax[ax] > cmin[ax]:
             b = np.minimum(((c[:, ax] - cmin[ax]) / (cmax[ax] - cmin[ax]) * SAH_BINS).astype(int), SAH_BINS - 1)
             cnt = np.bincount(b, minlength=SAH_BINS)
             blo = np.full((SAH_BINS, 3), np.inf)
@@ -57,7 +61,9 @@ def bvh(tris, sah=True):
                 if ln[k] and rn[k + 1]:
                     cost[k] = _area(llo[k], lhi[k]) * ln[k] + _area(rlo[k + 1], rhi[k + 1]) * rn[k + 1]
             k = int(np.argmin(cost))
-            if np.isfinite(cost[k]):
+            # Each child must still fit if all subsequent splits are medians.
+            capacity = LEAF << (max_depth - depth - 1)
+            if np.isfinite(cost[k]) and max(ln[k], rn[k + 1]) <= capacity:
                 left = b <= k
                 order[s:e] = np.concatenate([idx[left], idx[~left]])
                 mid = int(left.sum())

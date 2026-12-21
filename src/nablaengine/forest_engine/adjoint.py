@@ -1375,7 +1375,7 @@ __device__ void adj_substep(Adj& s, const float* rec, int lane, float* dbg, cons
   }
   adj_integrator(s, lane);  // A1
   adj_solves(s, rec, lane);  // A1, A2
-#ifdef DK_ADJ_SURR
+#if defined(DK_ADJ_SURR) && DK_ADJ_STAGE >= 2 && DK_ADJ_CONTACTS
   if (!(s.sur_mu > 0.f)) asm volatile("bar.sync 1, 64;" ::: "memory");  // (sur_mu > 0 already synced in adj_solves)
 #else
   asm volatile("bar.sync 1, 64;" ::: "memory");  // warp 1's poses
@@ -1631,19 +1631,24 @@ def cuda_source(m, max_contacts=None, terrain=None, max_rows=None, params=None, 
     step.check_capacity(m, max_contacts, max_rows, terrain)
     from nablaengine.forest_engine import margin, midphase as _mid, noslip as _ns
     margin.check(m, terrain, bool(surrogate), _ns.enabled(m), _mid.enabled(m))
+    dynamic_geoms = ()
+    if params and "geom_pos" in params.fields:
+        from nablaengine.forest_engine import slot_params
+        dynamic_geoms = frozenset(slot_params.targets(m, params)["geom_pos"])
+    step_hdr = step.step_header(m, max_contacts, max_rows, dynamic_geoms=dynamic_geoms)
     maxd = source.max_depth(m)
     from nablaengine.forest_engine import elliptic
     from nablaengine.model import invweight
     from nablaengine.forest_engine import world_params
     if terrain is None:
-        src = (source.header(m, maxd, 1) + step.EXTRA_HEADER + step.step_header(m, max_contacts, max_rows)
+        src = (source.header(m, maxd, 1) + step.EXTRA_HEADER + step_hdr
                + tape.header(m, max_contacts, max_rows=max_rows, sleeping=sleeping, **({"motor": True} if motor is not None else {}))
                + header(m) + source.DEVICE + step.STEP_DEVICE + step.STEP_KERNEL + adjoint_contact.source(m)
                + ADJ_DEVICE + ADJ_KERNEL)
     else:
         from nablaengine.forest_engine import terrain as _ter
         src = (source.header(m, maxd, 1) + step.EXTRA_HEADER
-               + _ter.header(step.step_header(m, max_contacts, max_rows), m, terrain)
+               + _ter.header(step_hdr, m, terrain)
                + tape.header(m, max_contacts, tape.kind(terrain), max_rows=max_rows, sleeping=sleeping,
                              **({"motor": True} if motor is not None else {}))
                + header(m) + source.DEVICE + _ter.step_source(step.STEP_DEVICE + step.STEP_KERNEL, terrain, m)

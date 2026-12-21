@@ -19,8 +19,8 @@ ADJ_UB_STRUCT = (
     "        };\n"
     "        struct {\n"
     "          float sgx[NGEOMC][3], sgq[NGEOMC][4];  // adj_sur_hessian: the collision geoms' poses\n"
-    "          float sjr[6][32];  // adj_sur_hessian: compacted active-support spatial columns (KDOF <= 32)\n"
-    "          unsigned char sdof[32];  // adj_sur_hessian: compacted active-support dof indices\n"
+    "          float sjr[6][KDOF <= 32 ? 32 : KDOF];  // adj_sur_hessian: compacted active-support spatial columns\n"
+    "          unsigned char sdof[KDOF <= 32 ? 32 : KDOF];  // adj_sur_hessian: compacted active-support dof indices\n"
     "        };\n"
     "      };\n")
 
@@ -354,7 +354,7 @@ __device__ __noinline__ void adj_sur_hessian(Adj& s, int lane) {
       }
       const unsigned m1 = c_ancmask[c1], m2 = c_ancmask[c2];
       int nd = 0;
-      for (int i0 = 0; i0 < NV; i0 += 32) {  // compact active support dofs (nd <= KDOF <= 32) into one warp
+      for (int i0 = 0; i0 < NV; i0 += 32) {  // compact active support dofs (nd <= KDOF)
         const int i = i0 + lane;
         const bool act = i < NV && ((((m1 ^ m2) >> c_dofbody[i]) & 1u) != 0);
         const unsigned am = __ballot_sync(0xffffffffu, act);
@@ -392,31 +392,47 @@ __device__ __noinline__ void adj_sur_hessian(Adj& s, int lane) {
         nd += __popc(am);
       }
       __syncwarp();
-      const int db = lane < nd ? (int)s.sdof[lane] : 0;
-      float sb[6] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-      if (lane < nd) {
+      // Tile the lower triangle by column. Wide supports broadcast rows from
+      // shared memory so a can also address the next tile.
 #pragma unroll
-        for (int r = 0; r < 6; r++) sb[r] = s.sjr[r][lane];
-      }
-      const float wsb[6] = {
-        W[0] * sb[0] + W[1] * sb[1] + W[3] * sb[2] + W[6] * sb[3] + W[10] * sb[4] + W[15] * sb[5],
-        W[1] * sb[0] + W[2] * sb[1] + W[4] * sb[2] + W[7] * sb[3] + W[11] * sb[4] + W[16] * sb[5],
-        W[3] * sb[0] + W[4] * sb[1] + W[5] * sb[2] + W[8] * sb[3] + W[12] * sb[4] + W[17] * sb[5],
-        W[6] * sb[0] + W[7] * sb[1] + W[8] * sb[2] + W[9] * sb[3] + W[13] * sb[4] + W[18] * sb[5],
-        W[10] * sb[0] + W[11] * sb[1] + W[12] * sb[2] + W[13] * sb[3] + W[14] * sb[4] + W[19] * sb[5],
-        W[15] * sb[0] + W[16] * sb[1] + W[17] * sb[2] + W[18] * sb[3] + W[19] * sb[4] + W[20] * sb[5],
-      };
-      for (int a = 0; a < nd; a++) {
-        const int da = __shfl_sync(0xffffffffu, db, a);
-        const float sa0 = __shfl_sync(0xffffffffu, sb[0], a);
-        const float sa1 = __shfl_sync(0xffffffffu, sb[1], a);
-        const float sa2 = __shfl_sync(0xffffffffu, sb[2], a);
-        const float sa3 = __shfl_sync(0xffffffffu, sb[3], a);
-        const float sa4 = __shfl_sync(0xffffffffu, sb[4], a);
-        const float sa5 = __shfl_sync(0xffffffffu, sb[5], a);
-        if (lane <= a) {
-          const float acc = sa0 * wsb[0] + sa1 * wsb[1] + sa2 * wsb[2] + sa3 * wsb[3] + sa4 * wsb[4] + sa5 * wsb[5];
-          s.L[TRI(da, db)] += acc;
+      for (int base = 0; base < KDOF; base += 32) {
+        const int b = base + lane;
+        const int db = b < nd ? (int)s.sdof[b] : 0;
+        float sb[6] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        if (b < nd) {
+#pragma unroll
+          for (int r = 0; r < 6; r++) sb[r] = s.sjr[r][b];
+        }
+        const float wsb[6] = {
+          W[0] * sb[0] + W[1] * sb[1] + W[3] * sb[2] + W[6] * sb[3] + W[10] * sb[4] + W[15] * sb[5],
+          W[1] * sb[0] + W[2] * sb[1] + W[4] * sb[2] + W[7] * sb[3] + W[11] * sb[4] + W[16] * sb[5],
+          W[3] * sb[0] + W[4] * sb[1] + W[5] * sb[2] + W[8] * sb[3] + W[12] * sb[4] + W[17] * sb[5],
+          W[6] * sb[0] + W[7] * sb[1] + W[8] * sb[2] + W[9] * sb[3] + W[13] * sb[4] + W[18] * sb[5],
+          W[10] * sb[0] + W[11] * sb[1] + W[12] * sb[2] + W[13] * sb[3] + W[14] * sb[4] + W[19] * sb[5],
+          W[15] * sb[0] + W[16] * sb[1] + W[17] * sb[2] + W[18] * sb[3] + W[19] * sb[4] + W[20] * sb[5],
+        };
+        for (int a = base; a < nd; a++) {
+#if KDOF <= 32
+          const int da = __shfl_sync(0xffffffffu, db, a);
+          const float sa0 = __shfl_sync(0xffffffffu, sb[0], a);
+          const float sa1 = __shfl_sync(0xffffffffu, sb[1], a);
+          const float sa2 = __shfl_sync(0xffffffffu, sb[2], a);
+          const float sa3 = __shfl_sync(0xffffffffu, sb[3], a);
+          const float sa4 = __shfl_sync(0xffffffffu, sb[4], a);
+          const float sa5 = __shfl_sync(0xffffffffu, sb[5], a);
+#else
+          const int da = s.sdof[a];
+          const float sa0 = s.sjr[0][a];
+          const float sa1 = s.sjr[1][a];
+          const float sa2 = s.sjr[2][a];
+          const float sa3 = s.sjr[3][a];
+          const float sa4 = s.sjr[4][a];
+          const float sa5 = s.sjr[5][a];
+#endif
+          if (b <= a) {
+            const float acc = sa0 * wsb[0] + sa1 * wsb[1] + sa2 * wsb[2] + sa3 * wsb[3] + sa4 * wsb[4] + sa5 * wsb[5];
+            s.L[TRI(da, db)] += acc;
+          }
         }
       }
       __syncwarp();
@@ -508,9 +524,7 @@ def _param_device(src):
     return out
 
 
-def _params(src, m, params):
-    tors = "foot_torsional" in params.fields
-    mus = "(PFOOT(pair) ? s.musw : PMUS(pair))" if tors else "PMUS(pair)"
+def _params(src, mus):
     src = _rep(src, PARAM_ANCHOR, _param_device(src) + PARAM_ANCHOR)
     i = src.index(PARAM_CALL_HEAD)
     j = src.index(PARAM_CALL_TAIL[0], i)
@@ -533,10 +547,11 @@ def apply(src, m, params=None):
     """The engine source (adjoint.cuda_source's full text, after forest_engine.world_params' edits of a build with
     per-world parameters params) with the surrogates; asserts every anchor once."""
     import mujoco
+    from nablaengine.forest_engine.world_params import MUS_FOOT
     if int(m.opt.cone) == int(mujoco.mjtCone.mjCONE_ELLIPTIC):
         raise ValueError("contact_surrogate: the pyramidal friction cone only (the model has opt.cone = elliptic)")
     tors = bool(params) and "foot_torsional" in params.fields
-    mus = "(PFOOT(pair) ? s.musw : PMUS(pair))" if tors else "PMUS(pair)"
+    mus = MUS_FOOT.format(p="pair") if tors else "PMUS(pair)"
     src = _rep(src, *ADJ_STRUCT)
     src = _rep(src, *ADJ_UB_STRUCT)
     src = _rep(src, DECL_ANCHOR, DEVICE + DECL + DECL_ANCHOR)
@@ -549,7 +564,7 @@ def apply(src, m, params=None):
     cu = CONTACTS_USE if not params else tuple(x.replace("cw, dbg)", "cw, dbg, pp)") for x in CONTACTS_USE)
     src = _rep(src, *cu)
     if params:
-        src = _params(src, m, params)
+        src = _params(src, mus)
     mt = re.search(r"  float d, p\[3\], fr\[9\], nu;\n((?:  [^\n]*;[^\n]*\n)*?)  const int br = (adj_pair_geom(?:_aux)?\(pair, slot, (?:s\.taux\[c\], )?)"
                    r"s\.gx, s\.gq, &d, p, fr, &nu, nullptr, nullptr([^)]*)\);\n", src)
     assert mt, "surrogate: adj_contact_one's replay call"
@@ -565,8 +580,7 @@ def apply(src, m, params=None):
         if tors:
             hess = _rep(hess, "const float wv = dot3(fr, Ov), wa = dot3(fr, Oa), mus = PMUS(pair);",
                         f"const float wv = dot3(fr, Ov), wa = dot3(fr, Oa), mus = {mus};")
-            hess = _rep(hess, "const float musj = dm == 4 ? PMUS(pj) : 0.f;",
-                        "const float musj = dm == 4 ? (PFOOT(pj) ? s.musw : PMUS(pj)) : 0.f;")
+            hess = _rep(hess, "const float musj = PMUS(pair);", f"const float musj = {mus};")
     hess = hess.replace("  float d, p[3], fr[9], nu;\n  adj_pair_geom(", "  float d, p[3], fr[9], nu;\n" + mt.group(1)
                         + "  adj_pair_geom(")
     hess = _rep(hess, "adj_pair_geom(pair, slot, ", mt.group(2))

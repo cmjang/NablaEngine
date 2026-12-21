@@ -6,7 +6,7 @@ opt.cone = elliptic (the pyramidal text unchanged). MuJoCo Warp 3.17's semantics
 step.pair_param_sets floors the friction values at MJ_MINMU = 1e-5 for elliptic models (as MuJoCo Warp's contacts are)."""
 import numpy as np
 from nablaengine.g1_engine import elliptic as E
-LS_START = "    constexpr int RT = (NEFC + 31) / 32;\n    typedef typename ZWord<(RT <= 16)>::T ZT;  // 2 bits per row\n"
+LS_START = "    // BEGIN PYRAMIDAL LINE SEARCH\n"
 LS_END = "    zsame = !__any_sync(0xffffffffu, chg);  // then the next H is this one\n"
 
 LS_NEW = r"""    constexpr int RT = (NEFC + 31) / 32;

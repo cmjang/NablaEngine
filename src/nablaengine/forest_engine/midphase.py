@@ -87,7 +87,7 @@ def _is_hand(b, kids, chain_len):
     return len(kids[b]) >= 2 and all((c := chain_len(k)) is not None and c <= CHAIN for k in kids[b])
 
 
-def tables(m):
+def tables(m, dynamic_geoms=()):
     """The mid-phase tables of model m (dict), or None for a model without pairs or beyond the table limits (255
     nodes, 255 groups)."""
     from nablaengine.forest_engine import step
@@ -101,9 +101,15 @@ def tables(m):
         for g in f["geoms"]:
             fix[g] = i
     plane = int(mujoco.mjtGeom.mjGEOM_PLANE)
+    # A geom with a per-world offset needs its own sphere centred at s.gx[g].
+    def node_key(g):
+        if gb[g] == 0 or m.geom_type[g] == plane or g in dynamic_geoms:
+            return ("g", g)
+        return ("b", int(gb[g]))
+
     node_of, nodes = {}, []
     for i, g in enumerate(cg):
-        key = ("g", g) if gb[g] == 0 or m.geom_type[g] == plane else ("b", int(gb[g]))
+        key = node_key(g)
         if key not in node_of:
             node_of[key] = len(nodes)
             nodes.append((key, []))
@@ -146,9 +152,7 @@ def tables(m):
     runs, rstart = [], []
     for p in range(m.npair):
         g1, g2 = step.pair_order(m, int(m.pair_geom1[p]), int(m.pair_geom2[p]))
-        k1 = ("g", g1) if gb[g1] == 0 or m.geom_type[g1] == plane else ("b", int(gb[g1]))
-        k2 = ("g", g2) if gb[g2] == 0 or m.geom_type[g2] == plane else ("b", int(gb[g2]))
-        r = (node_of[k1], node_of[k2])
+        r = (node_of[node_key(g1)], node_of[node_key(g2)])
         if not runs or runs[-1] != r:
             runs.append(r)
             rstart.append(p)

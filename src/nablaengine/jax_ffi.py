@@ -1120,7 +1120,8 @@ def library_sources(m, foot_pairs, forward_unit=False, target=None, terrain=None
     host_kernel = host.KERNEL
     if E.forest:
         from nablaengine._optional import FOREST, load as _load
-        host_kernel = _load("nablaengine.forest_engine", FOREST, "nv128").host(host_kernel, m)
+        _nv128 = _load("nablaengine.forest_engine", FOREST, "nv128")
+        host_kernel = _nv128.host(host_kernel, m)
         host_kernel = _load("nablaengine.forest_engine", FOREST, "margin_convex").host(host_kernel, m)
     if cspec is not None:
         from nablaengine.g1_engine import contact_forces as _cf
@@ -1144,7 +1145,6 @@ def library_sources(m, foot_pairs, forward_unit=False, target=None, terrain=None
         _cvjp = _load("nablaengine.forest_engine", FOREST, "contact_vjp")
         _cvjp.check(m, cspec, ter, surrogate, bam)
         engine = _cvjp.engine(engine, cspec, m)
-        _nv128 = _load("nablaengine.forest_engine", FOREST, "nv128")
         if _nv128.needed(m):  # the active limit rows' count is in the record's reserved word
             engine = _nv128.NLIM_RE.sub("s.nlimw", engine)
         if cspec.foot_split:
@@ -1214,6 +1214,8 @@ def library_sources(m, foot_pairs, forward_unit=False, target=None, terrain=None
         if sleeping == "persistent":
             from nablaengine.forest_engine.schedule import stride
             src = stride(src)
+        if E.forest and _nv128.needed(m):
+            src = "#include <mutex>\n" + src
         units[f"{pfx}.cu"] = src
         defines[f"{pfx}.cu"] = [f"-DDK_ADJ_CLAMP_KV={v[0]}", f"-DDK_ADJ_NORMAL={v[1]}"]
         if os.environ.get("DK_ADJ_STAGE") and (E.forest or adj_stage(E, m) != adj_stage_default(E)):

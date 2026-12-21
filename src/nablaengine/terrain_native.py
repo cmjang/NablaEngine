@@ -443,7 +443,7 @@ __device__ float terrain_round_ray(int e, const float* p, const float* v, float*
       if(fabsf(den)<1e-15f) { if(gap<0.f) return -1.f; continue; }
       const float t=gap/den;
       if(den<0.f && t>lo) {lo=t;enter=i;}
-      if(den>0.f && t<hi) {hi=t;leave=i;}
+      if(den>0.f && (t<hi || (leave<0 && t==hi))) {hi=t;leave=i;}
       if(lo>hi) return -1.f;
     }
     int face=lo>=0.f?enter:leave;

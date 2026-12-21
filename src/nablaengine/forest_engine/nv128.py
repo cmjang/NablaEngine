@@ -408,17 +408,19 @@ WPSM_DEV = r"""// (nv128 stage 6) k_pre's / k_post's dynamic shared memory: size
 static void nv128_optin(int k, size_t bytes) {
   static bool done[2][64] = {};
   int dev = 0;
-  cudaGetDevice(&dev);
+  if (cudaGetDevice(&dev) != cudaSuccess) return;
+  static std::mutex mutex;
+  std::lock_guard<std::mutex> lock(mutex);
   if (dev < 0 || dev >= 64 || done[k][dev]) return;
-  done[k][dev] = true;
   if (k) {
-    cudaFuncSetAttribute(k_post, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)bytes);
+    if (cudaFuncSetAttribute(k_post, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)bytes) != cudaSuccess) return;
   } else {
-    cudaFuncSetAttribute(k_pre, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)bytes);
+    if (cudaFuncSetAttribute(k_pre, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)bytes) != cudaSuccess) return;
 #if CV_DEFER
-    cudaFuncSetAttribute(k_pre_a, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)bytes);
+    if (cudaFuncSetAttribute(k_pre_a, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)bytes) != cudaSuccess) return;
 #endif
   }
+  done[k][dev] = true;
 }
 static size_t nv128_smem(int k) {
   const size_t base = k ? sizeof(SimN) : sizeof(SimP);
@@ -2058,9 +2060,9 @@ __device__ __forceinline__ void nvl_copy_async(float* dst, const float* src, int
     const unsigned base = static_cast<unsigned>(__cvta_generic_to_shared(dst));
 #pragma unroll 4
     for (int q = lane * 4; q < NNZ_LH; q += 128) {
-      asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\\n" :: "r"(base + (unsigned)(q * 4)), "l"(src + q));
+      asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\\n" :: "r"(base + (unsigned)(q * 4)), "l"(src + q) : "memory");
     }
-    asm volatile("cp.async.commit_group;\\n" ::);
+    asm volatile("cp.async.commit_group;\\n" ::: "memory");
     return;
   }
 #endif
@@ -2070,7 +2072,7 @@ __device__ __forceinline__ void nvl_copy_async(float* dst, const float* src, int
 }
 __device__ __forceinline__ void nvl_copy_wait(const float* dst) {
 #if __CUDA_ARCH__ >= 800
-  if (__isShared(dst)) asm volatile("cp.async.wait_all;\\n" ::);
+  if (__isShared(dst)) asm volatile("cp.async.wait_all;\\n" ::: "memory");
 #endif
   __syncwarp();
 }

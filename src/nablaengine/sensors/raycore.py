@@ -154,7 +154,7 @@ __device__ __forceinline__ float tr_box_fast(const float* pos, const float* R, c
       int s0 = -1, s1 = 1;
       if (t0 > t1) { const float tmp = t0; t0 = t1; t1 = tmp; s0 = 1; s1 = -1; }
       if (t0 > tmin) { tmin = t0; fa = i; fs = s0; }
-      if (t1 < tfar) { tfar = t1; fa_far = i; fs_far = s1; }
+      if (t1 < tfar || (fa_far < 0 && t1 == tfar)) { tfar = t1; fa_far = i; fs_far = s1; }
       if (tmin > tfar) return -1.f;
     }
   }

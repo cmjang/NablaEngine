@@ -383,7 +383,7 @@ def _apply_geom_pos(src, m, params, lay):
         tab[cg.index(gid)] = k
     hdr = (
         f"#define PW_GPOS {lay['geom_pos'][0]}  // per-world geom_pos (forest_engine.slot_params)\n"
-        f"__device__ const signed char c_pw_gpos[{ng_arr}] = {{{', '.join(map(str, tab))}}};\n"
+        f"__device__ const short c_pw_gpos[{ng_arr}] = {{{', '.join(map(str, tab))}}};\n"
         "__device__ __forceinline__ const float* slot_gpos(const float* pw, int g) {\n"
         "  const int k = c_pw_gpos[g];\n"
         "  return (pw && k >= 0) ? pw + PW_GPOS + 3 * k : c_gpos + 3 * g;\n"
@@ -401,12 +401,10 @@ def _apply_geom_pos(src, m, params, lay):
         raise RuntimeError(f"slot_params (geom_pos): c_gpos read found {src.count(old_rot)} times")
     src = src.replace(old_rot, new_rot, 1)
 
-    for old_call, new_call in (
-        ("geom_pose(g, s.Q[b], s.X[b], s.gx[g], s.gq[g]);", "geom_pose(g, s.Q[b], s.X[b], s.gx[g], s.gq[g], s.pw);"),
-        ("geom_pose(g, s.Q[b], s.X[b], s.sgx[g], s.sgq[g]);", "geom_pose(g, s.Q[b], s.X[b], s.sgx[g], s.sgq[g], s.pw);"),
-    ):
-        if old_call in src:
-            src = src.replace(old_call, new_call)
+    for dst in ("s.gx[g], s.gq[g]", "s.sgx[g], s.sgq[g]"):
+        for pose in ("s.Q[b], s.X[b]", "s.fixq[c_fixg[g]], s.fixx[c_fixg[g]]"):
+            call = f"geom_pose(g, {pose}, {dst}"
+            src = src.replace(call + ");", call + ", s.pw);")
     return src
 
 

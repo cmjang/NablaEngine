@@ -431,17 +431,24 @@ def _fixtures_header(m):
     return h
 
 
-def _groups_header(m):
+def _groups_header(m, dynamic_geoms=()):
     from nablaengine.forest_engine import midphase
     if midphase.enabled(m):
-        return midphase.header(m)
+        tables = midphase.tables(m, dynamic_geoms)
+        if tables is not None:
+            return midphase.header(m, tables)
     bg = broad_groups(m)
     if bg is None:
         return "#define BROAD_GROUPS 0  // the broad phase over every pair (step.broad_groups)\n"
     w, st, rad = bg
+    if dynamic_geoms:
+        # Bit 17 bypasses only the static body sphere. The first geom and
+        # the subsequent per-pair tests already use current world poses.
+        moving = {int(m.geom_bodyid[g]) for g in dynamic_geoms}
+        w = [e | (1 << 17) if ((e >> 8) & 255) in moving else e for e in w]
     return (f"#define BROAD_GROUPS 1  // the two-level broad phase (step.broad_groups)\n#define NGRP {len(w)}\n"
             f"#define NCAND {min(NCAND, m.npair)}\n"
-            f"__device__ const unsigned c_grp[{len(w)}] = {{{', '.join(map(str, w))}}};  // g1 | body << 8 | plane << 16\n"
+            f"__device__ const unsigned c_grp[{len(w)}] = {{{', '.join(map(str, w))}}};  // g1 | body << 8 | plane << 16 | dynamic << 17\n"
             f"__device__ const unsigned short c_gstart[{len(st)}] = {{{', '.join(map(str, st))}}};\n"
             f"__device__ const float c_brad[{len(rad)}] = {{{', '.join(repr(float(np.float32(r * (1 + 1e-5) + 1e-6))) + 'f' for r in rad)}}};\n")
 
@@ -455,7 +462,7 @@ def clamp_implicit():
     return g1_step.clamp_implicit()
 
 
-def step_header(m, max_contacts=None, max_rows=None):
+def step_header(m, max_contacts=None, max_rows=None, *, dynamic_geoms=()):
     from nablaengine.g1_engine import step as g1_step
     p, g, kdof = m.npair, len(collision_geoms(m)), max(max_support(m), 1)
     hs = hess_columns(kdof)
@@ -473,7 +480,7 @@ def step_header(m, max_contacts=None, max_rows=None):
 #define HSETS {len(hs)}  // Hessian assembly (hess_columns(KDOF)): sets of 3 passes, their first rows, pairs per lane
 #define HSET_LO {{{", ".join(str(lo) for lo, _, _ in hs)}}}
 __device__ const unsigned c_hcol[{len(hcol or [0])}] = {{{", ".join(map(str, hcol or [0]))}}};  // a | b << 8 | thr << 16
-{_groups_header(m)}{_fixtures_header(m)}#define HAS_BOX {int(any(m.geom_type[g] == mujoco.mjtGeom.mjGEOM_BOX for g in collision_geoms(m)))}  // compile box code
+{_groups_header(m, dynamic_geoms)}{_fixtures_header(m)}#define HAS_BOX {int(any(m.geom_type[g] == mujoco.mjtGeom.mjGEOM_BOX for g in collision_geoms(m)))}  // compile box code
 #define BOX_BOX_CCD {0 if m.opt.disableflags & mujoco.mjtDisableBit.mjDSBL_NATIVECCD else 1}  // the model's box-box: native CCD (MuJoCo Warp's default) or the separating-axis primitive
 #define FLOOR_G {floor_geom(m)}  // the geom table index of the only plane (-1: none or several)
 {convex.header(m, collision_geoms(m))}#define HAS_DEFER {int(has_defer(m))}  // pairs for the split forward's k_ccd (step.has_defer)
@@ -2449,7 +2456,9 @@ __device__ void substep_pre(S& s, const float* ctrl, int lane, float* rec) {
         const unsigned e = c_grp[gi];
         const int g1 = e & 255u, b = (e >> 8) & 255u;
         float dif[3] = {RSUB(s.X[b][0], s.gx[g1][0]), RSUB(s.X[b][1], s.gx[g1][1]), RSUB(s.X[b][2], s.gx[g1][2])};
-        if (e >> 16) {
+        if (e & (1u << 17)) {
+          keep = true;
+        } else if (e & (1u << 16)) {
           float n[3];
           zaxis_rn(s.gq[g1], n);
           keep = dot3(dif, n) <= c_brad[b];
@@ -2690,7 +2699,7 @@ __device__ void substep_post(S& s, int iterations, int lane, int* niter_out, flo
   // Newton solver from the warm start (or qacc_smooth when that is cheaper).
   // Fast paths: (1) if warm start is identically zero, M*0 = 0 and J*0 = 0 without matvec/rows_jv;
   // (2) at qacc0 = M^-1 qsm, the quadratic term 0.5*(Ma - qsm)*(qacc0 - qacc0) is identically 0, so cost0 does not
-  // need matvec(M, qacc0); only when qacc0 wins do we set Ma = qsm (exact since M*qacc0 = qsm).
+  // need matvec(M, qacc0); compute Ma only if qacc0 wins to retain the FP32 solve residual.
   const float scale = 1.f / (c_sopt[1] * NV), tol = c_sopt[2];
   bool warm_nz = false;
   for (int i = lane; i < NV; i += 32) warm_nz |= (s.qacc[i] != 0.f);
@@ -2723,7 +2732,7 @@ __device__ void substep_post(S& s, int iterations, int lane, int* niter_out, flo
     for (int r = lane; r < s.nefc; r += 32) s.efc_jar[r] = s.efc_jv[r];
     __syncwarp();
   } else {
-    for (int i = lane; i < NV; i += 32) s.Ma[i] = s.qsm[i];
+    matvec(s.M, s.qacc, s.Ma, lane);
     __syncwarp();
     cost = cost0;
   }
@@ -2780,6 +2789,7 @@ __device__ void substep_post(S& s, int iterations, int lane, int* niter_out, flo
     float a1 = 0.f, a2 = 0.f;
     for (int i = lane; i < NV; i += 32) { a1 += (s.Ma[i] - s.qsm[i]) * s.p[i]; a2 += s.p[i] * s.Mp[i]; }
     a1 = warp_sum(a1); a2 = warp_sum(a2);
+    // BEGIN PYRAMIDAL LINE SEARCH
     // Cache the first LS_REG tiles (up to 128 rows) in registers; beyond that, read directly from shared memory
     // (s.efc_jar / s.efc_jv / s.efc_D) so large-NEFC builds (e.g. RT=20 at 83 DOF) do not spill rx/rj/rD/rF to
     // local memory (STACK: 216B -> 0B on sm_86/89/120). Bitwise identical to full register arrays.

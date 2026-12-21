@@ -506,8 +506,8 @@ def apply_small(src, m):
     nvl_solve, and cuts adjoint tape reads to NNZ words. No-op for models plan() rejects (e.g. 35-DOF G1)."""
     import os
     import mujoco
-    from nablaengine.forest_engine import nv128, tree_chol
-    if (m.nv > 64 or not nv128.level_mode() or tree_chol.mode() != "0"
+    from nablaengine.forest_engine import nv128, reuse_small, tree_chol
+    if (m.nv > 64 or (m.nv <= 32 and reuse_small.on()) or not nv128.level_mode() or tree_chol.mode() != "0"
             or os.environ.get("DK_FOREST_CHOL_BLK", "0").strip() not in ("", "0")
             or int(m.opt.cone) != int(mujoco.mjtCone.mjCONE_PYRAMIDAL)
             or not nv128.tree_ok(m) or not tree_chol.hessian_ok(m)):
