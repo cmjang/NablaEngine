@@ -570,46 +570,11 @@ def apply_small(src, m):
         slot = [nnz] * (nv * (nv + 1) // 2)
         for q, e in enumerate(tl["tri"]):
             slot[e] = q
-        doff, desc_flat = [0], []
-        for u in range(nv):
-            desc_flat.extend(T["desc"][u])
-            doff.append(len(desc_flat))
-        tables = (
-            f"__device__ const unsigned short nvs_slot[NTRI] = {{{lst(slot)}}};\n"
-            f"__constant__ unsigned short sur_cb[{nv}] = {{{lst(tl['tbase'])}}};\n"
-            f"__constant__ unsigned char sur_dep[{nv}] = {{{lst(tl['depth'])}}};\n"
-            f"__constant__ unsigned short sur_doff[{nv + 1}] = {{{lst(doff)}}};\n"
-            f"__device__ const unsigned char sur_desc[{max(len(desc_flat), 1)}] = {{{lst(desc_flat or [0])}}};\n"
-        )
+        tables, rebuild = nv128.sur_rebuild_tables_and_code(T, tl["tbase"], tl["depth"], nv)
+        tables = f"__device__ const unsigned short nvs_slot[NTRI] = {{{lst(slot)}}};\n" + tables
         src = src.replace("struct Adj {", tables + "struct Adj {", 1)
         start = src.index("  for (int i = NV - 1; i >= 0; i--) {  // H = L L'")
         end = src.index("  const unsigned below", start)
-        # In M's dof tree par[i] < i, every descendant r of u has r > u, so roots-first is u = 0 .. NV - 1
-        rebuild = (
-            "  // In-place H = R' R on M's tree pattern (roots first: desc[u] all have r > u, still holding R)\n"
-            "  for (int u = 0; u < NV; u++) {\n"
-            "    const int cu = sur_cb[u], du = sur_dep[u], d0 = sur_doff[u], d1 = sur_doff[u + 1];\n"
-            "    float acc[2] = {0.f, 0.f};\n"
-            "    const float ruu = s.L[cu + du];\n"
-            "    for (int t = 0; t < 2; t++) {\n"
-            "      const int e = lane + 32 * t;\n"
-            "      if (e <= du) {\n"
-            "        float h = ruu * s.L[cu + e];\n"
-            "        for (int k = d0; k < d1; k++) {\n"
-            "          const int cr = sur_cb[sur_desc[k]];\n"
-            "          h = __fmaf_rn(s.L[cr + du], s.L[cr + e], h);\n"
-            "        }\n"
-            "        acc[t] = h;\n"
-            "      }\n"
-            "    }\n"
-            "    __syncwarp();\n"
-            "    for (int t = 0; t < 2; t++) {\n"
-            "      const int e = lane + 32 * t;\n"
-            "      if (e <= du) s.L[cu + e] = acc[t];\n"
-            "    }\n"
-            "    __syncwarp();\n"
-            "  }\n"
-        )
         src = src[:start] + rebuild + src[end:]
         src = src.replace(
             "          s.L[TRI(da, db)] += acc;\n",

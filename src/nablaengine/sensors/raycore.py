@@ -135,6 +135,40 @@ __device__ __forceinline__ float tr_quad(float a, float b, float c) {
   return x0 >= 0.f ? x0 : (x1 >= 0.f ? x1 : -1.f);
 }
 
+// Branchless 3-axis slab ray-box test (no sqrtf, early-out against tmax; exact same hit/normal contract as tr_box)
+__device__ __forceinline__ float tr_box_fast(const float* pos, const float* R, const float* sz,
+                                             const float* pnt, const float* vec, float tmax, float* nrm) {
+  const float dif[3] = {pnt[0] - pos[0], pnt[1] - pos[1], pnt[2] - pos[2]};
+  float lp[3], lv[3];
+  mtv3(R, dif, lp);
+  mtv3(R, vec, lv);
+  float tmin = -TR_INF, tfar = tmax;
+  int fa = -1, fs = 0, fa_far = -1, fs_far = 0;
+#pragma unroll
+  for (int i = 0; i < 3; i++) {
+    if (fabsf(lv[i]) <= TR_MINVAL) {
+      if (fabsf(lp[i]) > sz[i]) return -1.f;
+    } else {
+      const float inv = 1.f / lv[i];
+      float t0 = (-sz[i] - lp[i]) * inv, t1 = (sz[i] - lp[i]) * inv;
+      int s0 = -1, s1 = 1;
+      if (t0 > t1) { const float tmp = t0; t0 = t1; t1 = tmp; s0 = 1; s1 = -1; }
+      if (t0 > tmin) { tmin = t0; fa = i; fs = s0; }
+      if (t1 < tfar) { tfar = t1; fa_far = i; fs_far = s1; }
+      if (tmin > tfar) return -1.f;
+    }
+  }
+  if (tfar < 0.f) return -1.f;
+  const bool outside = tmin >= 0.f;
+  const float hit = outside ? tmin : tfar;
+  const int ax = outside ? fa : fa_far;
+  const int sg = outside ? fs : fs_far;
+  if (ax < 0) return -1.f;
+  const float nl[3] = {ax == 0 ? float(sg) : 0.f, ax == 1 ? float(sg) : 0.f, ax == 2 ? float(sg) : 0.f};
+  mv3(R, nl, nrm);
+  return hit;
+}
+
 // ray_box (MuJoCo Warp): all[6] per side solutions (or -1), nrm world
 __device__ float tr_box(const float* pos, const float* R, const float* sz, const float* pnt, const float* vec, float* all,
                         float* nrm) {
@@ -321,7 +355,7 @@ __device__ void cast_terrain(const Scene& S, const float* p, const float* v, flo
   float tnx = fabsf(gx) > TR_MINVAL ? t0 + ((gx > 0.f ? float(c + 1) : float(c)) - ux) / gx : TR_INF;
   float tny = fabsf(gy) > TR_MINVAL ? t0 + ((gy > 0.f ? float(r + 1) : float(r)) - uy) / gy : TR_INF;
   float tin = t0;
-  int seen[4] = {-1, -1, -1, -1}, nseen = 0;  // heightfields already cast (each in many cells: once per ray)
+  int seen[8] = {-1, -1, -1, -1, -1, -1, -1, -1}, nseen = 0;  // heightfields already cast (each in many cells: once per ray)
   for (int it = 0; it < nx + ny + 2; it++) {
     const float texit0 = fminf(fminf(tnx, tny), t1);
     // the cell's elements unless the ray stays above their top over the cell
@@ -336,9 +370,14 @@ __device__ void cast_terrain(const Scene& S, const float* p, const float* v, flo
     if (!above)
     for (TerrainCell cell(S.cstart, S.citems, nx, r, c); cell.more();) {
       const int e = cell.next();
-      float all[6], nn[3], d;
-      if (e < nbox) { RSTAT(1, 1); const float* b = S.box + 15 * e; d = tr_box(b, b + 3, b + 12, p, v, all, nn); take(d, ID_BOX + e, nn, best, bid, bn); }
-      else if (Shapes && S.cap && e >= nbox + int(S.grid[6])) {
+      float nn[3], d;
+      if (e < nbox) {
+        RSTAT(1, 1);
+        const float* b = S.box + 15 * e;
+        const float tmax = *best >= 0.f ? *best : maxd;
+        d = tr_box_fast(b, b + 3, b + 12, p, v, tmax, nn);
+        take(d, ID_BOX + e, nn, best, bid, bn);
+      } else if (Shapes && S.cap && e >= nbox + int(S.grid[6])) {
         int tt;
         const float* row = terrain_round_row(S, e, &tt);
         int mi = tt == 6 ? int((row - S.meshes)/19) : -1;
@@ -346,8 +385,11 @@ __device__ void cast_terrain(const Scene& S, const float* p, const float* v, flo
         take(d, ID_SHAPE + e, nn, best, bid, bn);
       } else {
         const int j = e - nbox;
-        if (j == seen[0] || j == seen[1] || j == seen[2] || j == seen[3]) continue;
-        seen[nseen & 3] = j;
+        bool dup = false;
+#pragma unroll
+        for (int s_ = 0; s_ < 8; s_++) dup |= (j == seen[s_]);
+        if (dup) continue;
+        seen[nseen & 7] = j;
         nseen++;
         RSTAT(2, 1);
         d = tr_hfield(S, j, p, v, nn);
@@ -386,10 +428,10 @@ __global__ void k_mesh_cull(Scene S, int B, const float* pos, const float* rot, 
   for (int k = 0; k < 4; k++) o[3 + k] = gq[k];
   qrot(gq, mg + 8, t);
   for (int k = 0; k < 3; k++) c[k] = gp[k] + t[k] - pos[3 * w + k];  // the sphere centre from the apex
-  {  // the angular test of the rays: a unit direction v can meet the (inflated) sphere only if v . c >= cos |c|
-    const float ri = mg[11] + offmax, dc = sqrtf(dot3(c, c));
+  {  // the angular test of the rays: a unit direction v can meet the (inflated) sphere only if v . c >= sqrt(|c|^2 - r^2)
+    const float ri = mg[11] + offmax, d2c = dot3(c, c);
     for (int k = 0; k < 3; k++) o[8 + k] = c[k];
-    o[11] = dc > ri ? sqrtf(fmaxf(dc * dc - ri * ri, 0.f)) / dc : -2.f;  // cos of the angular radius; inside: always
+    o[11] = d2c > ri * ri ? sqrtf(d2c - ri * ri) : -TR_INF;  // precomputed threshold (avoids per-ray sqrtf)
   }
   const float ax[3] = {rot[9 * w], rot[9 * w + 3], rot[9 * w + 6]}, rad = mg[11] + offmax;
   const float along = dot3(c, ax), d2 = dot3(c, c), perp = sqrtf(fmaxf(d2 - along * along, 0.f));
@@ -401,8 +443,19 @@ __global__ void k_mesh_cull(Scene S, int B, const float* pos, const float* rot, 
   if (keep) atomicOr(S.mmask + mask_words(S.nmesh) * w + (g >> 5), 1u << (g & 31));
 }
 
+__device__ __forceinline__ float aabb_tnear(const float* nb, const float* lp, const float* iv, float tmax) {
+  float tmin = 0.f, tfar = tmax;
+#pragma unroll
+  for (int k = 0; k < 3; k++) {
+    float a = (nb[k] - lp[k]) * iv[k], b = (nb[3 + k] - lp[k]) * iv[k];
+    if (a > b) { const float t = a; a = b; b = t; }
+    tmin = fmaxf(tmin, a); tfar = fminf(tfar, b);
+  }
+  return tmin <= tfar ? tmin : TR_INF;
+}
+
 // the robot's mesh geoms that can meet the ray cone (mmask), each in its frame (mpose), their BVH (two-sided
-// Moller-Trumbore), nearest child first
+// Moller-Trumbore), child-test-before-push nearest child first
 __device__ void cast_robot(const Scene& S, int w, const float* p, const float* v, float* best, int* bid, float* bn) {
   for (int h = 0; h < mask_words(S.nmesh); h++) {
     unsigned bits = S.mmask[mask_words(S.nmesh) * w + h];
@@ -411,10 +464,9 @@ __device__ void cast_robot(const Scene& S, int w, const float* p, const float* v
       bits &= bits - 1u;
       const float* mg = S.mgeom + 12 * g;
       const float* mp = S.mpose + ((size_t)w * S.nmesh + g) * MP;
-      {  // the angular test (k_mesh_cull): the direction against the sphere's cone from the sensor origin
+      {  // the angular test (k_mesh_cull): v . c >= sqrt(|c|^2 - r^2)
         const float vc = v[0] * mp[8] + v[1] * mp[9] + v[2] * mp[10];
-        const float cc = sqrtf(mp[8] * mp[8] + mp[9] * mp[9] + mp[10] * mp[10]);
-        if (vc < mp[11] * cc) continue;
+        if (vc < mp[11]) continue;
       }
       const float gq[4] = {mp[3], mp[4], mp[5], mp[6]};
       float dif[3] = {p[0] - mp[0], p[1] - mp[1], p[2] - mp[2]}, lp[3], lv[3];
@@ -427,28 +479,35 @@ __device__ void cast_robot(const Scene& S, int w, const float* p, const float* v
         const float tnear = -bb - sqrtf(fmaxf(bb * bb - cc, 0.f));
         if (*best >= 0.f && tnear > *best) continue;
       }
-      const float iv[3] = {1.f / lv[0], 1.f / lv[1], 1.f / lv[2]};
-      int stack[32], sp = 0;  // (median-split BVH depth: about log2(triangles / LEAF) + 1 < 20)
-      stack[sp++] = S.mroot[g];
+      // Safe inverse ray direction (avoids 0 * inf = NaN on axis-aligned rays)
+      const float iv[3] = {
+        1.f / (fabsf(lv[0]) > 1e-20f ? lv[0] : copysignf(1e-20f, lv[0])),
+        1.f / (fabsf(lv[1]) > 1e-20f ? lv[1] : copysignf(1e-20f, lv[1])),
+        1.f / (fabsf(lv[2]) > 1e-20f ? lv[2] : copysignf(1e-20f, lv[2])),
+      };
+      const int root = S.mroot[g];
+      float tmax0 = *best >= 0.f ? *best : TR_INF;
+      if (aabb_tnear(S.nodeb + 6 * root, lp, iv, tmax0) >= TR_INF) continue;
+      int stack[32], sp = 0;  // (bvh() caps depth < 32 via median fallback)
+      stack[sp++] = root;
       float hit = -1.f, hn[3] = {0.f, 0.f, 0.f};
       while (sp) {
         const int nd = stack[--sp];
-        const float* nb = S.nodeb + 6 * nd;
-        float tmin = 0.f, tmax = *best >= 0.f ? *best : TR_INF;
-        if (hit >= 0.f) tmax = fminf(tmax, hit);
-        for (int k = 0; k < 3; k++) {
-          float a = (nb[k] - lp[k]) * iv[k], b = (nb[3 + k] - lp[k]) * iv[k];
-          if (a > b) { const float t = a; a = b; b = t; }
-          tmin = fmaxf(tmin, a); tmax = fminf(tmax, b);
-        }
-        if (tmin > tmax) continue;
         const int l = S.nodei[2 * nd], rr = S.nodei[2 * nd + 1];
-        if (l >= 0) {  // push the farther child first (by the children's box centres along the ray)
-          const float *bl = S.nodeb + 6 * l, *br = S.nodeb + 6 * rr;
-          float dl = 0.f, dr = 0.f;
-          for (int k = 0; k < 3; k++) { dl += (bl[k] + bl[3 + k]) * lv[k]; dr += (br[k] + br[3 + k]) * lv[k]; }
-          if (sp + 2 <= 32) {
-            if (dl <= dr) { stack[sp++] = rr; stack[sp++] = l; } else { stack[sp++] = l; stack[sp++] = rr; }
+        if (l >= 0) {  // Aila-Laine: test both children's AABBs before pushing; push farther first
+          float tmax = *best >= 0.f ? *best : TR_INF;
+          if (hit >= 0.f) tmax = fminf(tmax, hit);
+          const float tl = aabb_tnear(S.nodeb + 6 * l, lp, iv, tmax);
+          const float tr = aabb_tnear(S.nodeb + 6 * rr, lp, iv, tmax);
+          const bool hl = tl < TR_INF, hr = tr < TR_INF;
+          if (hl && hr) {
+            if (sp + 2 <= 32) {
+              if (tl <= tr) { stack[sp++] = rr; stack[sp++] = l; } else { stack[sp++] = l; stack[sp++] = rr; }
+            }
+          } else if (hl) {
+            if (sp < 32) stack[sp++] = l;
+          } else if (hr) {
+            if (sp < 32) stack[sp++] = rr;
           }
           continue;
         }
@@ -515,9 +574,10 @@ __global__ void __launch_bounds__(RAY_BLOCK, STATIC_MINB) k_rays_static(Scene S,
   if (Shapes) for (int k = 0; k < S.nobj; k++) {
     const float* b = S.obj + ((size_t)w * S.nobj + k) * 15;
     if (!(b[12] > 0.f)) continue;
-    float all[6], nn[3];
+    float nn[3];
     const int tt = terrain_object_type(b);
-    float d = tt == 3 ? tr_box(b, b + 3, b + 12, p, v, all, nn)
+    const float tmax = best >= 0.f ? best : maxd;
+    float d = tt == 3 ? tr_box_fast(b, b + 3, b + 12, p, v, tmax, nn)
                       : shape_ray(T, tt, b, tt == 6 ? int(b[13]) : -1, p, v, nn);
     take(d, ID_OBJECT + k, nn, &best, &bid, bn);
   }
@@ -533,7 +593,12 @@ __global__ void __launch_bounds__(RAY_BLOCK, ROBOT_MINB) k_rays_robot(Scene S, i
   const long long tid = (long long)blockIdx.x * blockDim.x + threadIdx.x;
   if (tid >= (long long)B * N) return;
   const int w = int(tid / N), n = int(tid % N);
-  if (S.nmesh <= 64 && !S.mmask[2 * w] && !S.mmask[2 * w + 1]) return;
+  {
+    const int nw = mask_words(S.nmesh);
+    unsigned any_m = 0u;
+    for (int h = 0; h < nw; h++) any_m |= S.mmask[nw * w + h];
+    if (!any_m) return;
+  }
   if (dpw) { off += (size_t)w * N * 3; dir += (size_t)w * N * 3; }
   float p[3], v[3];
   world_ray(w, n, pos, rot, off, dir, p, v);

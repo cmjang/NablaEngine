@@ -179,10 +179,10 @@ __global__ void k_refine(Scene S, int B, int N, const float* pos, const float* r
       float e1[3], e2[3], pv[3], tv[3], qv[3], hn[3];
       for (int c = 0; c < 3; c++) { e1[c] = T[3 + c] - T[c]; e2[c] = T[6 + c] - T[c]; }
       cross(lv, e2, pv);
-      const float det = dot3(e1, pv), id = 1.f / det;
+      const float det = dot3(e1, pv);
       for (int c = 0; c < 3; c++) tv[c] = lp[c] - T[c];
       cross(tv, e1, qv);
-      float d = dot3(e2, qv) * id;
+      float d = fabsf(det) >= 1e-12f ? dot3(e2, qv) / det : -1.f;
       if (!(d >= 0.f)) d = t[tid];  // (degenerate: the hardware's distance)
       cross(e1, e2, hn);
       float nw[3];

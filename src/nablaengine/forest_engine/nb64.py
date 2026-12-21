@@ -21,10 +21,45 @@ def ancmask_packed(m, mask):
     return halves.astype(np.float32), ("c_ancmask", "u", "nb", 2)
 
 
+def _level_tables(m):
+    """Compile-time packed level-bucket tables for NB > 32: c_lvl_body[NB], c_lvl_off[MAXD + 2],
+    and internal bodies (c_nchild[b] > 0) c_ilvl_body / c_ilvl_off so accumulate/CRB skips leaves."""
+    nb = int(m.nbody)
+    depth = [0] * nb
+    nchild = [0] * nb
+    for b in range(1, nb):
+        p = int(m.body_parentid[b])
+        depth[b] = depth[p] + 1
+        nchild[p] += 1
+    maxd = max(depth)
+    by_lvl = [[] for _ in range(maxd + 1)]
+    iby_lvl = [[] for _ in range(maxd + 1)]
+    for b in range(nb):
+        by_lvl[depth[b]].append(b)
+        if b >= 1 and nchild[b] > 0:
+            iby_lvl[depth[b]].append(b)
+    body, off = [], [0]
+    for L in range(maxd + 1):
+        body.extend(by_lvl[L])
+        off.append(len(body))
+    ibody, ioff = [], [0]
+    for L in range(maxd + 1):
+        ibody.extend(iby_lvl[L])
+        ioff.append(len(ibody))
+    if not ibody:
+        ibody = [0]
+    return (
+        f"static __device__ const unsigned char c_lvl_body[{len(body)}] = {{{', '.join(map(str, body))}}};\n"
+        f"static __constant__ const unsigned char c_lvl_off[{len(off)}] = {{{', '.join(map(str, off))}}};\n"
+        f"static __device__ const unsigned char c_ilvl_body[{len(ibody)}] = {{{', '.join(map(str, ibody))}}};\n"
+        f"static __constant__ const unsigned char c_ilvl_off[{len(ioff)}] = {{{', '.join(map(str, ioff))}}};\n"
+    )
+
+
 FORWARD = (
     ("DKC unsigned int c_ancmask[NB];\n", "DKC unsigned long long c_ancmask[NB];" + NOTE + "\n", 1),
     ("    if (d == L) {\n      float Qp[4], Xp[3], Wp[3], Vp[3], ALp[3], Ap[3], Qb[4], Xb[3], Wb[3], Vb[3], ALb[3], Ab[3];\n",
-     "    for (int b = lane; b < NB; b += 32) if (c_depth[b] == L) {  // (nb64: NB > 32, bodies lane and lane + 32)\n"
+     "    for (int _k = (int)c_lvl_off[L] + lane, b; _k < (int)c_lvl_off[L + 1] && ((b = (int)c_lvl_body[_k]), true); _k += 32) if (b >= 1) {  // (nb64: NB > 32, level-packed)\n"
      "      const int p = c_parent[b];\n"
      "      float Qp[4], Xp[3], Wp[3], Vp[3], ALp[3], Ap[3], Qb[4], Xb[3], Wb[3], Vb[3], ALb[3], Ab[3];\n", 1),
     ("  const int rt = (b >= 1 && b < NB) ? c_root[b] : 1;  // the body's tree root, whose origin is the tree's point O\n"
@@ -34,7 +69,7 @@ FORWARD = (
      "    const int rt = c_root[b];  // the body's tree root, whose origin is the tree's point O\n"
      "    const float O[3] = {s.X[rt][0], s.X[rt][1], s.X[rt][2]};\n", 1),
     ("    if (d == L && c_nchild[b] > 0) {\n      int nch = c_nchild[b];\n",
-     "    for (int b = lane; b < NB; b += 32) if (c_depth[b] == L && c_nchild[b] > 0) {" + NOTE + "\n"
+     "    for (int _k = (int)c_ilvl_off[L] + lane, b; _k < (int)c_ilvl_off[L + 1] && ((b = (int)c_ilvl_body[_k]), true); _k += 32) if (b >= 1) {" + NOTE + "\n"
      "      int nch = c_nchild[b];\n", 1),
     ("  if (b >= 1 && b < NB) torques(b, s.Q[b], s.F[b], s.N[b], s.qsm);  // qsm holds the bias for now\n"
      "  float sw[3], sv[3], kw[3], kv[3], n[3], f[3];\n"
@@ -66,12 +101,12 @@ FORWARD = (
 
 ADJOINT = (
     ("    if (d == L) {\n      const float *Qp = s.Q[p], *Xp = s.X[p];\n",
-     "    for (int b = lane; b < NB; b += 32) if (c_depth[b] == L) {" + NOTE + "\n"
+     "    for (int _k = (int)c_lvl_off[L] + lane, b; _k < (int)c_lvl_off[L + 1] && ((b = (int)c_lvl_body[_k]), true); _k += 32) if (b >= 1) {" + NOTE + "\n"
      "      const int p = c_parent[b];\n      const float *Qp = s.Q[p], *Xp = s.X[p];\n", 1),
     ("  float r[3];\n  for (int k = 0; k < 3; k++) r[k] = b < NB ? s.X[b][k] - s.X[p][k] : 0.f;\n"
      "  const float sa = s.at[i], sl = lam[i], sy = ny[i];\n  for (int L = 1; L <= MAXD; L++) {\n    if (d == L) {\n",
      "  for (int L = 1; L <= MAXD; L++) {\n"
-     "    for (int b = lane; b < NB; b += 32) if (c_depth[b] == L) {" + NOTE + "\n"
+     "    for (int _k = (int)c_lvl_off[L] + lane, b; _k < (int)c_lvl_off[L + 1] && ((b = (int)c_lvl_body[_k]), true); _k += 32) if (b >= 1) {" + NOTE + "\n"
      "      const int p = c_parent[b], i = c_dadr[b];\n"
      "      float r[3];\n      for (int k = 0; k < 3; k++) r[k] = s.X[b][k] - s.X[p][k];\n"
      "      const float sa = s.at[i], sl = lam[i], sy = ny[i];\n", 1),
@@ -79,7 +114,7 @@ ADJOINT = (
      "  for (int b = lane; b < NB; b += 32) if (b >= 1) {" + NOTE + "\n    float ip[3];\n    body_ipos(b, s.com, ip);\n"
      "    body_local_vjp(", 1),
     ("    if (d == L) {\n      float bW[3], bAL[3], bA[3], bAL2[3], bA2[3], bWl[3], bVl[3], bWy[3], bVy[3], F[3], N[3], t[3], u[3];\n",
-     "    for (int b = lane; b < NB; b += 32) if (c_depth[b] == L) {" + NOTE + "\n      const int p = c_parent[b];\n"
+     "    for (int _k = (int)c_lvl_off[L] + lane, b; _k < (int)c_lvl_off[L + 1] && ((b = (int)c_lvl_body[_k]), true); _k += 32) if (b >= 1) {" + NOTE + "\n      const int p = c_parent[b];\n"
      "      float bW[3], bAL[3], bA[3], bAL2[3], bA2[3], bWl[3], bVl[3], bWy[3], bVy[3], F[3], N[3], t[3], u[3];\n", 1),
     ("  const unsigned m1 = c_ancmask[b1], m2 = c_ancmask[b2], sup = m1 ^ m2;",
      "  const unsigned long long m1 = c_ancmask[b1], m2 = c_ancmask[b2], sup = m1 ^ m2;" + NOTE, 1),
@@ -166,6 +201,8 @@ def apply(src, m, part="engine"):
         )
     src = _apply(src, ((STALE_ASSERT, 'static_assert(NB <= 64, "the contact reduction: two passes, the bodies lane and '
                                       'lane + 32 (nb64)");', 1),) + FORWARD + adj)
+    decl = "DKC unsigned long long c_ancmask[NB];" + NOTE + "\n"
+    src = src.replace(decl, decl + _level_tables(m), 1)
     if "#ifdef DK_ADJ_DEBUG" in src and "__device__ void adj_residual(" in src:
         src = _apply(src, ADJ_DEBUG)
     return reduction(src)

@@ -26,9 +26,9 @@ def bvh(tris, sah=True):
     cen, lo_t, hi_t = t3.mean(1), t3.min(1), t3.max(1)
     order = np.arange(len(tris))
     bounds, ints = [], []
-    stack = [(0, len(tris), -1, 0)]
+    stack = [(0, len(tris), -1, 0, 0)]
     while stack:
-        s, e, parent, side = stack.pop()
+        s, e, parent, side, depth = stack.pop()
         idx = order[s:e]
         node = len(bounds)
         lo, hi = lo_t[idx].min(0), hi_t[idx].max(0)
@@ -42,7 +42,7 @@ def bvh(tris, sah=True):
         cmin, cmax = c.min(0), c.max(0)
         ax = int(np.argmax(cmax - cmin))
         mid = (e - s) // 2
-        if sah and cmax[ax] > cmin[ax]:
+        if sah and depth < 26 and cmax[ax] > cmin[ax]:
             b = np.minimum(((c[:, ax] - cmin[ax]) / (cmax[ax] - cmin[ax]) * SAH_BINS).astype(int), SAH_BINS - 1)
             cnt = np.bincount(b, minlength=SAH_BINS)
             blo = np.full((SAH_BINS, 3), np.inf)
@@ -66,8 +66,8 @@ def bvh(tris, sah=True):
         else:
             order[s:e] = idx[np.argpartition(c[:, ax], mid)]
         ints[node] = [0, 0]
-        stack.append((s + mid, e, node, 1))
-        stack.append((s, s + mid, node, 0))
+        stack.append((s + mid, e, node, 1, depth + 1))
+        stack.append((s, s + mid, node, 0, depth + 1))
     return np.asarray(bounds, np.float32), np.asarray(ints, np.int32), order
 
 

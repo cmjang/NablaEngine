@@ -2148,13 +2148,79 @@ def apply_level(src, m):
     return src
 
 
+def sur_rebuild_tables_and_code(T, cbase, depth, nv):
+    """Build level-batched roots-first H = R' R tables and CUDA loop (universal for any tree, NV <= 128)."""
+    doff, desc_flat = [0], []
+    for u in range(nv):
+        desc_flat.extend(T["desc"][u])
+        doff.append(len(desc_flat))
+    max_entries = max(depth) + 1
+    batch_t = min(4, max(2, (max_entries + 31) // 32))
+    batch_cap = 32 * batch_t
+    eu, ee, boff = [], [], [0]
+    cur = 0
+    for u in sorted(range(nv), key=lambda x: (depth[x], x)):
+        need = depth[u] + 1
+        if cur > 0 and cur + need > batch_cap:
+            boff.append(len(eu))
+            cur = 0
+        for e in range(need):
+            eu.append(u)
+            ee.append(e)
+        cur += need
+    boff.append(len(eu))
+    nbatch = len(boff) - 1
+    lst = lambda v: ", ".join(map(str, v))
+    tables = (
+        f"static __device__ const unsigned short sur_cb[{nv}] = {{{lst(cbase)}}};\n"
+        f"static __device__ const unsigned char sur_dep[{nv}] = {{{lst(depth)}}};\n"
+        f"static __device__ const unsigned short sur_doff[{nv + 1}] = {{{lst(doff)}}};\n"
+        f"static __device__ const unsigned char sur_desc[{max(len(desc_flat), 1)}] = {{{lst(desc_flat or [0])}}};\n"
+        f"static __device__ const unsigned char sur_eu[{len(eu)}] = {{{lst(eu)}}};\n"
+        f"static __device__ const unsigned char sur_ee[{len(ee)}] = {{{lst(ee)}}};\n"
+        f"static __constant__ const unsigned short sur_boff[{len(boff)}] = {{{lst(boff)}}};\n"
+    )
+    rebuild = (
+        f"  // In-place level-batched H = R' R (roots first: all reads of R precede __syncwarp(), writes after)\n"
+        f"  for (int bi = 0; bi < {nbatch}; bi++) {{\n"
+        f"    const int b0 = sur_boff[bi], b1 = sur_boff[bi + 1];\n"
+        f"    float acc[{batch_t}];\n"
+        f"#pragma unroll\n"
+        f"    for (int t = 0; t < {batch_t}; t++) {{\n"
+        f"      const int idx = b0 + lane + 32 * t;\n"
+        f"      if (idx < b1) {{\n"
+        f"        const int u = sur_eu[idx], e = sur_ee[idx];\n"
+        f"        const int cu = sur_cb[u], du = sur_dep[u], d0 = sur_doff[u], d1 = sur_doff[u + 1];\n"
+        f"        float h = s.L[cu + du] * s.L[cu + e];\n"
+        f"        for (int k = d0; k < d1; k++) {{\n"
+        f"          const int cr = sur_cb[sur_desc[k]];\n"
+        f"          h = __fmaf_rn(s.L[cr + du], s.L[cr + e], h);\n"
+        f"        }}\n"
+        f"        acc[t] = h;\n"
+        f"      }}\n"
+        f"    }}\n"
+        f"    __syncwarp();\n"
+        f"#pragma unroll\n"
+        f"    for (int t = 0; t < {batch_t}; t++) {{\n"
+        f"      const int idx = b0 + lane + 32 * t;\n"
+        f"      if (idx < b1) {{\n"
+        f"        const int u = sur_eu[idx], e = sur_ee[idx];\n"
+        f"        s.L[sur_cb[u] + e] = acc[t];\n"
+        f"      }}\n"
+        f"    }}\n"
+        f"  }}\n"
+        f"  __syncwarp();\n"
+    )
+    return tables, rebuild
+
+
 def sparse_surrogate(src, m, info, st):
     """Rebuild H = R'R and solve H_mu lambda = a* bar for sparse nv128 builds.
 
     When st["lh"] is True (no dynamic pairs: every contact pair is a clique of P_H),
     H_mu = H + sum_e c_e J_e' J_e stays strictly on the closure of P_H (clayout).
     We keep Adj::L at NNZ_ADJ (saving ~10 KB smem at 83 DOF), rebuild H = R'R in-place
-    in shared memory (roots-first over the elimination tree), update only closure entries,
+    in shared memory (level-batched roots-first over the elimination tree), update only closure entries,
     and solve with chol_solve_hp (upgraded to nvl_chol<false> by apply_level).
     Otherwise (dynamic pairs present), fall back to dense L[NTRI] + chol_solve_compact.
     """
@@ -2163,45 +2229,10 @@ def sparse_surrogate(src, m, info, st):
         T = ktree(info["kpar"])
         cl = st["cl"]
         nv = m.nv
-        doff, desc_flat = [0], []
-        for u in range(nv):
-            desc_flat.extend(T["desc"][u])
-            doff.append(len(desc_flat))
-        lst = lambda v: ", ".join(map(str, v))
-        tables = (
-            f"__constant__ unsigned short sur_cb[{nv}] = {{{lst(cl['cbase'])}}};\n"
-            f"__constant__ unsigned char sur_dep[{nv}] = {{{lst(cl['depth'])}}};\n"
-            f"__constant__ unsigned short sur_doff[{nv + 1}] = {{{lst(doff)}}};\n"
-            f"__device__ const unsigned char sur_desc[{max(len(desc_flat), 1)}] = {{{lst(desc_flat or [0])}}};\n"
-        )
+        tables, rebuild = sur_rebuild_tables_and_code(T, cl["cbase"], cl["depth"], nv)
         src = src.replace("struct Adj {", tables + "struct Adj {", 1)
         start = src.index("  for (int i = NV - 1; i >= 0; i--) {  // H = L L'")
         end = src.index("  const unsigned below", start)
-        rebuild = (
-            "  // In-place H = R' R on the closure of P_H (roots first: desc[u] all have r < u, still holding R)\n"
-            "  for (int u = NV - 1; u >= 0; u--) {\n"
-            "    const int cu = sur_cb[u], du = sur_dep[u], d0 = sur_doff[u], d1 = sur_doff[u + 1];\n"
-            "    float acc[2] = {0.f, 0.f};\n"
-            "    const float ruu = s.L[cu + du];\n"
-            "    for (int t = 0; t < 2; t++) {\n"
-            "      const int e = lane + 32 * t;\n"
-            "      if (e <= du) {\n"
-            "        float h = ruu * s.L[cu + e];\n"
-            "        for (int k = d0; k < d1; k++) {\n"
-            "          const int cr = sur_cb[sur_desc[k]];\n"
-            "          h = __fmaf_rn(s.L[cr + du], s.L[cr + e], h);\n"
-            "        }\n"
-            "        acc[t] = h;\n"
-            "      }\n"
-            "    }\n"
-            "    __syncwarp();\n"
-            "    for (int t = 0; t < 2; t++) {\n"
-            "      const int e = lane + 32 * t;\n"
-            "      if (e <= du) s.L[cu + e] = acc[t];\n"
-            "    }\n"
-            "    __syncwarp();\n"
-            "  }\n"
-        )
         src = src[:start] + rebuild + src[end:]
         src = src.replace(
             "          s.L[TRI(da, db)] += acc;\n",

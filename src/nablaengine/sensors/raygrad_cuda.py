@@ -59,10 +59,12 @@ __global__ void __launch_bounds__(VJP_BLOCK) k_ray_vjp(VjpArgs A, const float* p
     float s[3] = {av * A.acam[0], av * A.acam[1], av * A.acam[2]};
     if (bu != 0.f || bv != 0.f) {
       if (A.ptype == 0) {
-        const float iX = 1.f / xcam[0];
-        s[0] += (bu * A.p0 * xcam[1] + bv * A.p1 * xcam[2]) * iX * iX;
-        s[1] -= bu * A.p0 * iX;
-        s[2] -= bv * A.p1 * iX;
+        if (fabsf(xcam[0]) > 1e-12f) {
+          const float iX = 1.f / xcam[0];
+          s[0] += (bu * A.p0 * xcam[1] + bv * A.p1 * xcam[2]) * iX * iX;
+          s[1] -= bu * A.p0 * iX;
+          s[2] -= bv * A.p1 * iX;
+        }
       } else {
         s[0] += bu * A.p0;
         s[1] += bv * A.p0;
@@ -94,10 +96,35 @@ __global__ void __launch_bounds__(VJP_BLOCK) k_ray_vjp(VjpArgs A, const float* p
       for (int k = 0; k < 3; k++) d[k] = P[k] + xc[k] - sp[k];
       mtv3(RS, d, loc);
       mtv3(RS, nn, nl);
-      float* o = sh + 12 + 12 * slot;
+      float v[12];
       for (int i = 0; i < 3; i++) {
-        atomicAdd(o + i, gx[i]);
-        for (int j = 0; j < 3; j++) atomicAdd(o + 3 + 3 * i + j, gx[i] * loc[j] - an * A.light[i] * nl[j]);
+        v[i] = gx[i];
+        for (int j = 0; j < 3; j++) v[3 + 3 * i + j] = gx[i] * loc[j] - an * A.light[i] * nl[j];
+      }
+      // Warp-level aggregation by slot (portable on sm_70/86/89/120) cuts shared atomic contention up to 32x
+      const unsigned active = __activemask();
+      const unsigned peer = __match_any_sync(active, slot);
+      const int leader = __ffs(peer) - 1;
+      const int lane = threadIdx.x & 31;
+      if (peer == 0xffffffffu) {
+        for (int k = 0; k < 12; k++) {
+          float val = v[k];
+          for (int m = 16; m > 0; m >>= 1) val += __shfl_down_sync(0xffffffffu, val, m);
+          v[k] = val;
+        }
+      } else {
+        float sum[12] = {};
+        unsigned m = peer;
+        while (m) {
+          const int src = __ffs(m) - 1;
+          m &= m - 1u;
+          for (int k = 0; k < 12; k++) sum[k] += __shfl_sync(peer, v[k], src);
+        }
+        for (int k = 0; k < 12; k++) v[k] = sum[k];
+      }
+      if (lane == leader) {
+        float* o = sh + 12 + 12 * slot;
+        for (int k = 0; k < 12; k++) atomicAdd(o + k, v[k]);
       }
     }
   }
@@ -114,7 +141,10 @@ extern "C" int dk_ray_vjp(cudaStream_t st, const VjpArgs* A, const float* pos, c
                           const float* dist, const int* gid, const float* nrm, const float* coef, float* out) {
   if (A->B <= 0) return 0;
   const size_t shm = sizeof(float) * (12 + 12 * (size_t)(A->nbody + A->K));
-  if (shm > 48 * 1024) return 2;
+  if (shm > 48 * 1024) {
+    if (cudaFuncSetAttribute(k_ray_vjp, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)shm) != cudaSuccess)
+      return 2;
+  }
   k_ray_vjp<<<A->B, VJP_BLOCK, shm, st>>>(*A, pos, rot, off, dir, xpos, xquat, obj, mbody, dist, gid, nrm, coef, out);
   return cudaGetLastError() == cudaSuccess ? 0 : 1;
 }

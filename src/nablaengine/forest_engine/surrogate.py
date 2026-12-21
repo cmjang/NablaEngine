@@ -19,7 +19,7 @@ ADJ_UB_STRUCT = (
     "        };\n"
     "        struct {\n"
     "          float sgx[NGEOMC][3], sgq[NGEOMC][4];  // adj_sur_hessian: the collision geoms' poses\n"
-    "          float sjr[4][32];  // adj_sur_hessian: compacted active-support rows J_e (KDOF <= 32)\n"
+    "          float sjr[6][32];  // adj_sur_hessian: compacted active-support spatial columns (KDOF <= 32)\n"
     "          unsigned char sdof[32];  // adj_sur_hessian: compacted active-support dof indices\n"
     "        };\n"
     "      };\n")
@@ -292,14 +292,66 @@ __device__ __noinline__ void adj_sur_hessian(Adj& s, int lane) {
       sur_contact_coef(s, c, pair, slot, zone, nr, cw);
       cb = c_gbody[PG1(pair)] | c_gbody[PG2(pair)] << 8 | dim << 16;
     }
+    unsigned rem = __ballot_sync(0xffffffffu, cb >= 0);
+    const int my_key = cb >= 0 ? (cb & 0xFFFF) : -1;
 #pragma unroll 1
-    for (int j = 0; j < nb; j++) {
-      const int cj = __shfl_sync(0xffffffffu, cb, j);
-      if (UNIFORM(cj < 0)) continue;
-      float w[18];
+    while (rem) {
+      const int j0 = __ffs(rem) - 1;
+      const int key = __shfl_sync(0xffffffffu, my_key, j0);
+      const unsigned grp = __ballot_sync(0xffffffffu, my_key == key) & rem;
+      rem &= ~grp;
+      const int c1 = key & 255, c2 = (key >> 8) & 255;
+      const float ox = __shfl_sync(0xffffffffu, cw[0], j0);
+      const float oy = __shfl_sync(0xffffffffu, cw[1], j0);
+      const float oz = __shfl_sync(0xffffffffu, cw[2], j0);
+      float W[21];
 #pragma unroll
-      for (int q = 0; q < 18; q++) w[q] = __shfl_sync(0xffffffffu, cw[q], j);
-      const int c1 = cj & 255, c2 = (cj >> 8) & 255, dm = cj >> 16;
+      for (int q = 0; q < 21; q++) W[q] = 0.f;
+      if (grp & (1u << lane)) {
+        const float rx = cw[0] - ox, ry = cw[1] - oy, rz = cw[2] - oz;
+        const float muj = PFOOT(pair) ? s.fric : PMU(pair);
+        const float n0 = cw[3], n1 = cw[4], n2 = cw[5];
+        const float t10 = cw[6], t11 = cw[7], t12 = cw[8];
+        const float t20 = cw[9], t21 = cw[10], t22 = cw[11];
+        auto add_row = [&](float c_e, float u0, float u1, float u2, float a0, float a1, float a2) {
+          if (c_e == 0.f) return;
+          const float f[6] = {u0, u1, u2, ry * u2 - rz * u1 + a0, rz * u0 - rx * u2 + a1, rx * u1 - ry * u0 + a2};
+          int wi = 0;
+#pragma unroll
+          for (int r = 0; r < 6; r++) {
+            const float cf = c_e * f[r];
+#pragma unroll
+            for (int c_ = 0; c_ <= r; c_++) { W[wi] = __fmaf_rn(cf, f[c_], W[wi]); wi++; }
+          }
+        };
+        if (dim >= 3) {
+          add_row(cw[12], n0 + muj * t10, n1 + muj * t11, n2 + muj * t12, 0.f, 0.f, 0.f);
+          add_row(cw[13], n0 - muj * t10, n1 - muj * t11, n2 - muj * t12, 0.f, 0.f, 0.f);
+          add_row(cw[14], n0 + muj * t20, n1 + muj * t21, n2 + muj * t22, 0.f, 0.f, 0.f);
+          add_row(cw[15], n0 - muj * t20, n1 - muj * t21, n2 - muj * t22, 0.f, 0.f, 0.f);
+#if HAS_CONDIM4
+          if (dim == 4) {
+            const float musj = PMUS(pair);
+            add_row(cw[16], n0, n1, n2, musj * n0, musj * n1, musj * n2);
+            add_row(cw[17], n0, n1, n2, -musj * n0, -musj * n1, -musj * n2);
+          }
+#endif
+        } else {
+          add_row(cw[12], n0, n1, n2, 0.f, 0.f, 0.f);
+        }
+      }
+      if (grp == (1u << j0)) {
+#pragma unroll
+        for (int q = 0; q < 21; q++) W[q] = __shfl_sync(0xffffffffu, W[q], j0);
+      } else {
+#pragma unroll
+        for (int q = 0; q < 21; q++) {
+          float v = W[q];
+#pragma unroll
+          for (int d = 16; d > 0; d >>= 1) v += __shfl_xor_sync(0xffffffffu, v, d);
+          W[q] = v;
+        }
+      }
       const unsigned m1 = c_ancmask[c1], m2 = c_ancmask[c2];
       int nd = 0;
       for (int i0 = 0; i0 < NV; i0 += 32) {  // compact active support dofs (nd <= KDOF <= 32) into one warp
@@ -324,55 +376,46 @@ __device__ __noinline__ void adj_sur_hessian(Adj& s, int lane) {
             if (jt == JSLIDE) {
               for (int t = 0; t < 3; t++) col[t] = z[t];
             } else {
-              for (int t = 0; t < 3; t++) { r[t] = w[t] - s.X[bi][t]; ang[t] = z[t]; }
+              r[0] = ox - s.X[bi][0]; r[1] = oy - s.X[bi][1]; r[2] = oz - s.X[bi][2];
+              for (int t = 0; t < 3; t++) ang[t] = z[t];
               cross(z, r, col);
             }
           }
-          const float cn = w[3] * col[0] + w[4] * col[1] + w[5] * col[2];
-          const float c1t = w[6] * col[0] + w[7] * col[1] + w[8] * col[2];
-          const float c2t = w[9] * col[0] + w[10] * col[1] + w[11] * col[2];
           s.sdof[k_slot] = (unsigned char)i;
-          s.sjr[0][k_slot] = sg * cn;
-          s.sjr[1][k_slot] = dm >= 3 ? sg * c1t : 0.f;
-          s.sjr[2][k_slot] = dm >= 3 ? sg * c2t : 0.f;
-          s.sjr[3][k_slot] = sg * (w[3] * ang[0] + w[4] * ang[1] + w[5] * ang[2]);  // n . z (spin rows)
+          s.sjr[0][k_slot] = sg * col[0];
+          s.sjr[1][k_slot] = sg * col[1];
+          s.sjr[2][k_slot] = sg * col[2];
+          s.sjr[3][k_slot] = sg * ang[0];
+          s.sjr[4][k_slot] = sg * ang[1];
+          s.sjr[5][k_slot] = sg * ang[2];
         }
         nd += __popc(am);
       }
       __syncwarp();
-      // the contact's friction coefficients (the pair of contact c0 + j: its table entry)
-      const unsigned ej = s.con[c0 + j];
-      const int pj = ej & 0xFFFFu;
-      const float muj = PFOOT(pj) ? s.fric : PMU(pj);
-#if HAS_CONDIM4
-      const float musj = dm == 4 ? PMUS(pj) : 0.f;
-#else
-      const float musj = 0.f;
-#endif
       const int db = lane < nd ? (int)s.sdof[lane] : 0;
-      const float nb_ = lane < nd ? s.sjr[0][lane] : 0.f;
-      const float t1b = lane < nd ? s.sjr[1][lane] : 0.f;
-      const float t2b = lane < nd ? s.sjr[2][lane] : 0.f;
-      const float sb = lane < nd ? s.sjr[3][lane] : 0.f;
+      float sb[6] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+      if (lane < nd) {
+#pragma unroll
+        for (int r = 0; r < 6; r++) sb[r] = s.sjr[r][lane];
+      }
+      const float wsb[6] = {
+        W[0] * sb[0] + W[1] * sb[1] + W[3] * sb[2] + W[6] * sb[3] + W[10] * sb[4] + W[15] * sb[5],
+        W[1] * sb[0] + W[2] * sb[1] + W[4] * sb[2] + W[7] * sb[3] + W[11] * sb[4] + W[16] * sb[5],
+        W[3] * sb[0] + W[4] * sb[1] + W[5] * sb[2] + W[8] * sb[3] + W[12] * sb[4] + W[17] * sb[5],
+        W[6] * sb[0] + W[7] * sb[1] + W[8] * sb[2] + W[9] * sb[3] + W[13] * sb[4] + W[18] * sb[5],
+        W[10] * sb[0] + W[11] * sb[1] + W[12] * sb[2] + W[13] * sb[3] + W[14] * sb[4] + W[19] * sb[5],
+        W[15] * sb[0] + W[16] * sb[1] + W[17] * sb[2] + W[18] * sb[3] + W[19] * sb[4] + W[20] * sb[5],
+      };
       for (int a = 0; a < nd; a++) {
         const int da = __shfl_sync(0xffffffffu, db, a);
-        const float na = __shfl_sync(0xffffffffu, nb_, a);
-        const float t1a = __shfl_sync(0xffffffffu, t1b, a);
-        const float t2a = __shfl_sync(0xffffffffu, t2b, a);
-        const float sa = __shfl_sync(0xffffffffu, sb, a);
+        const float sa0 = __shfl_sync(0xffffffffu, sb[0], a);
+        const float sa1 = __shfl_sync(0xffffffffu, sb[1], a);
+        const float sa2 = __shfl_sync(0xffffffffu, sb[2], a);
+        const float sa3 = __shfl_sync(0xffffffffu, sb[3], a);
+        const float sa4 = __shfl_sync(0xffffffffu, sb[4], a);
+        const float sa5 = __shfl_sync(0xffffffffu, sb[5], a);
         if (lane <= a) {
-          float acc = 0.f;
-          if (dm >= 3) {
-            const float u0a = na + muj * t1a, u0b = nb_ + muj * t1b, u1a = na - muj * t1a, u1b = nb_ - muj * t1b;
-            const float u2a = na + muj * t2a, u2b = nb_ + muj * t2b, u3a = na - muj * t2a, u3b = nb_ - muj * t2b;
-            acc = w[12] * u0a * u0b + w[13] * u1a * u1b + w[14] * u2a * u2b + w[15] * u3a * u3b;
-            if (dm == 4) {
-              const float u4a = na + musj * sa, u4b = nb_ + musj * sb, u5a = na - musj * sa, u5b = nb_ - musj * sb;
-              acc += w[16] * u4a * u4b + w[17] * u5a * u5b;
-            }
-          } else {
-            acc = w[12] * na * nb_;
-          }
+          const float acc = sa0 * wsb[0] + sa1 * wsb[1] + sa2 * wsb[2] + sa3 * wsb[3] + sa4 * wsb[4] + sa5 * wsb[5];
           s.L[TRI(da, db)] += acc;
         }
       }

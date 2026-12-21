@@ -5,7 +5,7 @@ import os
 import mujoco
 import numpy as np
 
-CHAIN = 4
+CHAIN = 6
 PAD_REL, PAD_ABS = 1e-4, 1e-4
 TEXT = "nablaengine_midphase"
 
