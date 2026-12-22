@@ -8,7 +8,9 @@ import numpy as np
 WIDTHS = {"foot_solref": 2, "foot_solimp": 4, "dof_damping": "nv", "dof_armature": "nv", "dof_frictionloss": "nv",
           "frictionloss_solref": 2, "frictionloss_solimp": 4, "torso_mass": 1,
           "torso_inertia": 3, "foot_torsional": 1, "object_size": 3, "gravity": 3, "xfrc": "xfrc",
-          "body_inertial": "inertial", "sole_thickness": 1, "foot_offset": 4, "actuator_kp": "nu", "actuator_kv": "nu"}
+          "body_inertial": "inertial", "sole_thickness": 1, "foot_offset": 4, "actuator_kp": "nu", "actuator_kv": "nu",
+          "body_pose": "pose", "geom_size": "sizes", "geom_pos": "gpos", "jnt_range": "ranges",
+          "terrain_mask": "tmask"}
 XFRC_WORDS = 9
 INERTIAL_WORDS = 7
 INVWEIGHT0 = ("model", "per_world", "per_world_mass")
@@ -31,6 +33,13 @@ class PhysicsParams:
     foot_axis: tuple = None
     nu: int = None
 
+    pose_bodies: tuple = ()
+    size_geoms: tuple = ()
+    size_max: tuple = None
+    pos_geoms: tuple = ()
+    range_joints: tuple = ()
+    terrain_mask_count: int = 0
+
     def __post_init__(self):
         f = tuple(self.fields)
         bad = [x for x in f if x not in WIDTHS]
@@ -51,6 +60,30 @@ class PhysicsParams:
                 raise ValueError(f"PhysicsParams size_geom={self.size_geom!r}: a geom name or id")
         elif self.size_geom is not None or self.object_size_max is not None:
             raise ValueError("PhysicsParams size_geom / object_size_max belong to the object_size field")
+        for field, attr in (("body_pose", "pose_bodies"), ("geom_size", "size_geoms"), ("geom_pos", "pos_geoms"), ("jnt_range", "range_joints")):
+            ids = _ids(getattr(self, attr))
+            if field in f:
+                if not ids or len(set(ids)) != len(ids) or not all(
+                        isinstance(x, (str, int)) and not isinstance(x, bool) for x in ids):
+                    raise ValueError(f"PhysicsParams {attr}: distinct names or ids required")
+            elif ids:
+                raise ValueError(f"PhysicsParams {attr} belongs to {field}")
+            object.__setattr__(self, attr, ids)
+        if "terrain_mask" in f:
+            if isinstance(self.terrain_mask_count, bool) or not isinstance(self.terrain_mask_count, (int, np.integer)) or self.terrain_mask_count < 1:
+                raise ValueError(f"PhysicsParams terrain_mask requires terrain_mask_count >= 1, got {self.terrain_mask_count!r}")
+            object.__setattr__(self, "terrain_mask_count", int(self.terrain_mask_count))
+        elif self.terrain_mask_count:
+            raise ValueError("PhysicsParams terrain_mask_count belongs to terrain_mask")
+        if "geom_size" in f:
+            if self.size_max is None:
+                raise ValueError("PhysicsParams geom_size requires size_max")
+            mx = np.broadcast_to(np.asarray(self.size_max, np.float64), (len(self.size_geoms), 3))
+            if not np.all(np.isfinite(mx) & (mx > 0)):
+                raise ValueError("PhysicsParams size_max: positive finite bounds required")
+            object.__setattr__(self, "size_max", tuple(tuple(float(v) for v in row) for row in mx))
+        elif self.size_max is not None:
+            raise ValueError("PhysicsParams size_max belongs to geom_size")
         xb = (self.xfrc_bodies,) if isinstance(self.xfrc_bodies, (str, int, np.integer)) else tuple(self.xfrc_bodies)
         xb = tuple(int(x) if isinstance(x, (int, np.integer)) and not isinstance(x, bool) else x for x in xb)
         if "xfrc" in f:
@@ -124,7 +157,12 @@ class PhysicsParams:
         for f in self.fields:
             w = (nv if WIDTHS[f] == "nv" else XFRC_WORDS * len(self.xfrc_bodies) if WIDTHS[f] == "xfrc"
                  else INERTIAL_WORDS * len(self.inertial_bodies) if WIDTHS[f] == "inertial"
-                 else self.nu if WIDTHS[f] == "nu" else WIDTHS[f])
+                 else self.nu if WIDTHS[f] == "nu"
+                 else 7 * len(self.pose_bodies) if WIDTHS[f] == "pose"
+                 else 3 * len(self.size_geoms) if WIDTHS[f] == "sizes"
+                 else 3 * len(self.pos_geoms) if WIDTHS[f] == "gpos"
+                 else 2 * len(self.range_joints) if WIDTHS[f] == "ranges"
+                 else int(self.terrain_mask_count) if WIDTHS[f] == "tmask" else WIDTHS[f])
             out[f] = (o, w)
             o += w
         return out
@@ -137,6 +175,13 @@ class PhysicsParams:
         body_inertial its bodies, with sole_thickness its geoms and normal, with foot_offset its feet, line and axis,
         with actuator_kp / actuator_kv nu, and a per-world invweight0 (as the last entry)."""
         extra = {}
+        for field, attr in (("body_pose", "pose_bodies"), ("geom_size", "size_geoms"), ("geom_pos", "pos_geoms"), ("jnt_range", "range_joints")):
+            if field in self.fields:
+                extra[attr] = list(getattr(self, attr))
+        if "terrain_mask" in self.fields:
+            extra["terrain_mask_count"] = int(self.terrain_mask_count)
+        if "geom_size" in self.fields:
+            extra["size_max"] = [list(row) for row in self.size_max]
         if "object_size" in self.fields:
             extra.update(size_geom=self.size_geom, object_size_max=list(self.object_size_max))
         if "xfrc" in self.fields:
@@ -162,10 +207,23 @@ class PhysicsParams:
         extra = [f for f in values if f not in lay]
         if missing or extra:
             raise ValueError(f"PhysicsParams.pack: missing {missing}, not in this build {extra}")
-        B = max(np.shape(np.atleast_2d(v))[0] for v in values.values())
+        B = max((np.asarray(values[f]).size // w for f, (_, w) in lay.items()), default=1)
         out = np.zeros((B, self.width(nv)), np.float32)
         for f, (o, w) in lay.items():
             out[:, o:o + w] = np.broadcast_to(np.asarray(values[f], np.float32).reshape(-1, w), (B, w))
+        for f, stride in (("body_pose", 7), ("geom_size", 3), ("geom_pos", 3), ("jnt_range", 2), ("terrain_mask", 1)):
+            if f not in lay:
+                continue
+            o, w = lay[f]
+            x = out[:, o:o+w].reshape(B, -1, stride)
+            if not np.all(np.isfinite(x)):
+                raise ValueError(f"PhysicsParams.pack: {f} must be finite")
+            if f == "body_pose" and not np.all(np.abs(np.linalg.norm(x[..., 3:], axis=-1) - 1) < 1e-5):
+                raise ValueError("PhysicsParams.pack: body_pose requires unit wxyz quaternions")
+            if f == "geom_size" and not np.all((x > 0) & (x <= np.asarray(self.size_max) * (1+1e-6))):
+                raise ValueError("PhysicsParams.pack: geom_size outside (0, size_max]")
+            if f == "jnt_range" and not np.all(x[..., 0] < x[..., 1]):
+                raise ValueError("PhysicsParams.pack: jnt_range requires lo < hi")
         if "dof_frictionloss" in lay:
             o, w = lay["dof_frictionloss"]
             if not np.all(out[:, o:o + w] >= 0):
@@ -260,6 +318,20 @@ class PhysicsParams:
             from nablaengine._optional import FOREST, load
             object_size = load("nablaengine.forest_engine", FOREST, "object_size")
             out["object_size"] = np.asarray(m.geom_size[object_size.size_geom(m, self, com_body)], np.float32)
+        if {"body_pose", "geom_size", "geom_pos", "jnt_range", "terrain_mask"} & set(self.fields):
+            from nablaengine.forest_engine.slot_params import targets
+            ids = targets(m, self)
+            if "body_pose" in self.fields:
+                b = ids["body_pose"]
+                out["body_pose"] = np.concatenate((m.body_pos[b], m.body_quat[b]), axis=1).reshape(-1)
+            if "geom_size" in self.fields:
+                out["geom_size"] = m.geom_size[ids["geom_size"]].reshape(-1)
+            if "geom_pos" in self.fields:
+                out["geom_pos"] = m.geom_pos[ids["geom_pos"]].reshape(-1)
+            if "jnt_range" in self.fields:
+                out["jnt_range"] = m.jnt_range[ids["jnt_range"]].reshape(-1)
+            if "terrain_mask" in self.fields:
+                out["terrain_mask"] = np.full((self.terrain_mask_count,), -1.0, np.float32)
         return out
 
 

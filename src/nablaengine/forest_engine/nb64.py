@@ -156,8 +156,16 @@ def apply(src, m, part="engine"):
                                            '(nb64: lane 0 the world)");', 1),))
     if "adj_sur_hessian(" in src:
         src = _apply(src, SURROGATE)
+    adj = ADJOINT
+    if "  if (b >= 1 && b < NB) {\n    float ip[7];\n    body_ipos(b, s.com, ip);\n    body_local_vjp(" in src:
+        adj = tuple(
+            (a.replace("float ip[3];", "float ip[7];"), b.replace("float ip[3];", "float ip[7];"), n)
+            if "body_local_vjp(" in a
+            else (a, b, n)
+            for a, b, n in ADJOINT
+        )
     src = _apply(src, ((STALE_ASSERT, 'static_assert(NB <= 64, "the contact reduction: two passes, the bodies lane and '
-                                      'lane + 32 (nb64)");', 1),) + FORWARD + ADJOINT)
+                                      'lane + 32 (nb64)");', 1),) + FORWARD + adj)
     if "#ifdef DK_ADJ_DEBUG" in src and "__device__ void adj_residual(" in src:
         src = _apply(src, ADJ_DEBUG)
     return reduction(src)

@@ -1023,12 +1023,19 @@ def library_sources(m, foot_pairs, forward_unit=False, target=None, terrain=None
             object_size.check(m, params, com_body, terrain)
             params = object_size.resolve(m, params, com_body)
             m = object_size.bound_model(m, params)
+        slot_params = load("nablaengine.forest_engine", FOREST, "slot_params")
+        if slot_params.active(params):
+            slot_params.check(m, params, terrain)
+            params = slot_params.resolve(m, params)
+            m = slot_params.bound_model(m, params)
     elif ({"object_size", "gravity", "xfrc", "body_inertial", "sole_thickness", "foot_offset", "dof_frictionloss",
-           "frictionloss_solref", "frictionloss_solimp", "actuator_kp", "actuator_kv"} & set(params.fields)
+           "frictionloss_solref", "frictionloss_solimp", "actuator_kp", "actuator_kv",
+           "body_pose", "geom_size", "geom_pos", "jnt_range", "terrain_mask"} & set(params.fields)
           or getattr(params, "invweight0", "model") != "model"):
         bad = [f for f in params.fields if f in ("object_size", "gravity", "xfrc", "body_inertial", "sole_thickness",
                                                  "foot_offset", "dof_frictionloss", "frictionloss_solref",
-                                                 "frictionloss_solimp", "actuator_kp", "actuator_kv")]
+                                                 "frictionloss_solimp", "actuator_kp", "actuator_kv",
+                                                 "body_pose", "geom_size", "geom_pos", "jnt_range", "terrain_mask")]
         bad += [f"invweight0={params.invweight0!r}"] if params.invweight0 != "model" else []
         raise ValueError(f"PhysicsParams {bad}: the forest engine only (this model goes to the G1 engine; route it "
                          "with nablaengine.engines.prefer_forest)")
@@ -1149,6 +1156,8 @@ def library_sources(m, foot_pairs, forward_unit=False, target=None, terrain=None
 
     def osz_host(text):
         text = object_size.host(text, engine) if "object_size" in params.fields else text
+        if E.forest:
+            text = slot_params.host(text, engine, params)
         return _capd.host(text) if _capd is not None else text
 
     def unit(v, fwd, pfx):

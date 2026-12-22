@@ -310,6 +310,17 @@ Domain randomization and system identification beyond `friction` and `com`. Choo
 | `foot_offset` | 4 | forest only: support offset under each foot (experimental) |
 | `actuator_kp` | nu | forest only: position gain of each actuator (`PhysicsParams(..., nu=m.nu)`) |
 | `actuator_kv` | nu | forest only: velocity gain of each actuator (`PhysicsParams(..., nu=m.nu)`) |
+| `body_pose` | 7 per body | forest only: per-world `(pos[3], quat[4])` frame for each `pose_bodies` body (e.g. dynamic hinge/slide slot roots) |
+| `geom_size` | 3 per geom | forest only: per-world primitive sizes for each `size_geoms` geom (bounded by `size_max`; mutually exclusive with `object_size`) |
+| `geom_pos` | 3 per geom | forest only: per-world local position offset for each `pos_geoms` geom (e.g. cabinet door panel offset scaling with width) |
+| `jnt_range` | 2 per joint | forest only: per-world `(lo, hi)` joint limits for each limited hinge/slide in `range_joints` |
+| `terrain_mask` | `terrain_mask_count` | forest + terrain only (opt-in): per-world static terrain element indices to hide during `collide_terrain` (`< 0` = inactive), preventing static/dynamic overlap when slots are active |
+
+For large interactive scenes (when `DynamicSlotPool.should_use_pool(total_dofs, total_trees)` is true, i.e., above
+static-compilation thresholds), `nablaengine.slots.DynamicSlotPool` binds per-world active catalog items `(B, K)` into
+$K$ compiled template slots via `body_pose`, `geom_size`, optional `geom_pos`, `jnt_range`, `body_inertial`, and
+optional `terrain_mask`, parking unused slots out of collision range. Small
+scenes stay on the zero-overhead static path. See `scripts/forest_slot_pool_check.py`.
 
 ```python
 phys = jax_ffi.EnginePhysics(mjm, nworld, foot_pairs, torso_id,

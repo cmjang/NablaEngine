@@ -431,17 +431,24 @@ def _fixtures_header(m):
     return h
 
 
-def _groups_header(m):
+def _groups_header(m, dynamic_geoms=()):
     from nablaengine.forest_engine import midphase
     if midphase.enabled(m):
-        return midphase.header(m)
+        tables = midphase.tables(m, dynamic_geoms)
+        if tables is not None:
+            return midphase.header(m, tables)
     bg = broad_groups(m)
     if bg is None:
         return "#define BROAD_GROUPS 0  // the broad phase over every pair (step.broad_groups)\n"
     w, st, rad = bg
+    if dynamic_geoms:
+        # Bit 17 bypasses only the static body sphere. The first geom and
+        # the subsequent per-pair tests already use current world poses.
+        moving = {int(m.geom_bodyid[g]) for g in dynamic_geoms}
+        w = [e | (1 << 17) if ((e >> 8) & 255) in moving else e for e in w]
     return (f"#define BROAD_GROUPS 1  // the two-level broad phase (step.broad_groups)\n#define NGRP {len(w)}\n"
             f"#define NCAND {min(NCAND, m.npair)}\n"
-            f"__device__ const unsigned c_grp[{len(w)}] = {{{', '.join(map(str, w))}}};  // g1 | body << 8 | plane << 16\n"
+            f"__device__ const unsigned c_grp[{len(w)}] = {{{', '.join(map(str, w))}}};  // g1 | body << 8 | plane << 16 | dynamic << 17\n"
             f"__device__ const unsigned short c_gstart[{len(st)}] = {{{', '.join(map(str, st))}}};\n"
             f"__device__ const float c_brad[{len(rad)}] = {{{', '.join(repr(float(np.float32(r * (1 + 1e-5) + 1e-6))) + 'f' for r in rad)}}};\n")
 
@@ -455,7 +462,7 @@ def clamp_implicit():
     return g1_step.clamp_implicit()
 
 
-def step_header(m, max_contacts=None, max_rows=None):
+def step_header(m, max_contacts=None, max_rows=None, *, dynamic_geoms=()):
     from nablaengine.g1_engine import step as g1_step
     p, g, kdof = m.npair, len(collision_geoms(m)), max(max_support(m), 1)
     hs = hess_columns(kdof)
@@ -473,7 +480,7 @@ def step_header(m, max_contacts=None, max_rows=None):
 #define HSETS {len(hs)}  // Hessian assembly (hess_columns(KDOF)): sets of 3 passes, their first rows, pairs per lane
 #define HSET_LO {{{", ".join(str(lo) for lo, _, _ in hs)}}}
 __device__ const unsigned c_hcol[{len(hcol or [0])}] = {{{", ".join(map(str, hcol or [0]))}}};  // a | b << 8 | thr << 16
-{_groups_header(m)}{_fixtures_header(m)}#define HAS_BOX {int(any(m.geom_type[g] == mujoco.mjtGeom.mjGEOM_BOX for g in collision_geoms(m)))}  // compile box code
+{_groups_header(m, dynamic_geoms)}{_fixtures_header(m)}#define HAS_BOX {int(any(m.geom_type[g] == mujoco.mjtGeom.mjGEOM_BOX for g in collision_geoms(m)))}  // compile box code
 #define BOX_BOX_CCD {0 if m.opt.disableflags & mujoco.mjtDisableBit.mjDSBL_NATIVECCD else 1}  // the model's box-box: native CCD (MuJoCo Warp's default) or the separating-axis primitive
 #define FLOOR_G {floor_geom(m)}  // the geom table index of the only plane (-1: none or several)
 {convex.header(m, collision_geoms(m))}#define HAS_DEFER {int(has_defer(m))}  // pairs for the split forward's k_ccd (step.has_defer)
@@ -2433,7 +2440,9 @@ __device__ void substep_pre(S& s, const float* ctrl, int lane, float* rec) {
         const unsigned e = c_grp[gi];
         const int g1 = e & 255u, b = (e >> 8) & 255u;
         float dif[3] = {RSUB(s.X[b][0], s.gx[g1][0]), RSUB(s.X[b][1], s.gx[g1][1]), RSUB(s.X[b][2], s.gx[g1][2])};
-        if (e >> 16) {
+        if (e & (1u << 17)) {
+          keep = true;
+        } else if (e & (1u << 16)) {
           float n[3];
           zaxis_rn(s.gq[g1], n);
           keep = dot3(dif, n) <= c_brad[b];
