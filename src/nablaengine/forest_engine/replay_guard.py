@@ -8,7 +8,7 @@ CALL_SUR = ("      bad = (zone || dbg) && !(d_ < 0.f);  // (the replay check: co
             "      bad = ((zone || dbg) && !(d_ < 0.f)) || d_ == ADJ_NO_REPLAY;  // (the replay check: contacts with a "
             "quadratic row,\n      // as without it, and any contact the replay does not find: replay_guard)\n"
             "      if ((zone || s.sur_mu > 0.f) && d_ != ADJ_NO_REPLAY) cb = c_gbody[PG1(pair)] | c_gbody[PG2(pair)] << 8;\n")
-SUR_RE = re.compile(r"\n( *)(adj_pair_geom\(pair, slot, s\.sgx, s\.sgq, &d, p, fr, &nu, nullptr, nullptr[^\n]*\));\n")
+SUR_RE = re.compile(r"\n( *)(adj_pair_geom(?:_aux)?\(pair, slot, (?:s\.taux\[c\], )?s\.sgx, s\.sgq, &d, p, fr, &nu, nullptr, nullptr[^\n]*\));\n")
 
 
 def needed(m):

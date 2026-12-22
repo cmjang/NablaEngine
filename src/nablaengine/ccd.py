@@ -885,6 +885,8 @@ struct CSink {
   int slot[SINK_MAX];
   float dist[SINK_MAX], pos[SINK_MAX][3], fr[SINK_MAX][9];
 };
+#endif
+// CSink is shared, but each CCD namespace has its own f3 argument type.
 __device__ __forceinline__ void sink_put(CSink& o, int slot, float dist, f3 pc, const float* frame) {
   if (o.n >= SINK_MAX) { o.unsupported |= 4; return; }
   o.slot[o.n] = slot; o.dist[o.n] = dist;
@@ -892,7 +894,6 @@ __device__ __forceinline__ void sink_put(CSink& o, int slot, float dist, f3 pc, 
   for (int k = 0; k < 9; k++) o.fr[o.n][k] = frame[k];
   o.n++;
 }
-#endif
 
 __device__ __forceinline__ CGeom cgeom_box(const float* p, const float* R, const float* s) {
   CGeom c;

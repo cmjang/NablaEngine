@@ -207,11 +207,12 @@ __device__ void terrain_sort_contacts(S& s, int ncon, int lane) {
 """
 
 
-def device_text(src):
+def device_text(src, m=None):
     """The tree engine's TERRAIN_DEVICE with capbox_segs generated from the forest text src and the forest's
     terrain_sort_contacts."""
     g1 = _g1_step()
-    dev = g1.TERRAIN_DEVICE
+    from nablaengine import terrain_native
+    dev = g1.TERRAIN_DEVICE.replace("@@TERRAIN_ROUND@@", terrain_native.device(forest=True, m=m))
     a = dev.index("// permutation of a per-contact array: contact c (lanes c, c - 32) moves to rk[c / 32]")
     b = dev.index("// the terrain's contacts of the robot geoms (virtual pairs NPAIR .. NPAIR + NTG - 1)")
     dev = dev[:a] + SORT_DEVICE + dev[b:]
@@ -313,7 +314,7 @@ OBJ_VEL_SLOT = r"""// (forest_engine.terrain, OBJ_VEL) the slots moved to the su
 #define OBJ_VW 18  // motion words per slot: v, w, s, a, al, sd
 __shared__ float dk_objk[TERRAIN_NOBJ * (15 + OBJ_VW)];
 __shared__ const float* dk_objc;
-__shared__ float dk_objt;  // the substep's time t = k h (obj_advance)
+__shared__ int dk_obj_step;  // number of rotations to replay in the motion VJP
 // object slot e's motion words at the substep: v (3) at the slot's position, w (3), world; s (3) slot frame; a, al
 // (world), sd (slot frame)
 __device__ __forceinline__ const float* obj_vel(int e) { return dk_obj + 15 * TERRAIN_NOBJ + OBJ_VW * e; }
@@ -379,8 +380,29 @@ __device__ __forceinline__ void obj_advance(int k, float h, int lane) {
     }
     for (int i = 9; i < OBJ_VW; i++) dv[i] = ov[i];
   }
-  if (lane == 0) { dk_obj = dk_objk; dk_objt = t; }
+  if (lane == 0) { dk_obj = dk_objk; dk_obj_step = k; }
   __syncwarp();
+}
+// Reverse the product of world-frame Euler rotations. J_l(phi)^T maps the
+// torque to each increment, and exp(-[phi]) carries it to the preceding pose.
+// Even at al=0 the al derivative weights the increments differently.
+__device__ void obj_rotation_vjp(int e, float h, float* torque, float* g) {
+  const float* ov = dk_objc + 15 * TERRAIN_NOBJ + OBJ_VW * e;
+  for (int j = dk_obj_step; j > 0; --j) {
+    float ph[3], a1[3], a2[3];
+    for (int i = 0; i < 3; i++) ph[i] = h * (ov[3 + i] + (j * h) * ov[12 + i]);
+    cross(ph, torque, a1);
+    cross(ph, a1, a2);
+    const float x = dot3(ph, ph), th = sqrtf(x);
+    const float ca = th < .03f ? .5f - x / 24.f : (1.f - cosf(th)) / x;
+    const float cb = th < .03f ? 1.f / 6.f - x / 120.f : (th - sinf(th)) / (x * th);
+    for (int i = 0; i < 3; i++) {
+      const float dw = h * (torque[i] - ca * a1[i] + cb * a2[i]);
+      g[3 + i] -= dw;
+      g[12 + i] -= (j * h) * dw;
+      torque[i] += ca * a2[i] - (1.f - x * cb) * a1[i];
+    }
+  }
 }
 """
 OBJ_VEL_FORWARD = (
@@ -505,26 +527,17 @@ OBJ_VEL_GRAD = (
      "    {  // (forest_engine.terrain, OBJ_VEL) the batch's object contacts' slot motion cotangents (after cb_coop)\n"
      "      const int oe = cb >= 0 && pair >= NPAIR && (slot >> 8) >= OBJ_E0 ? (slot >> 8) - OBJ_E0 : -1;\n"
      "      float g[18];\n"
-     "      const float t = dk_objt, tq = 0.5f * t * (t + c_misc[0]);  // d v_k / d a, d pos_k / d a\n"
+     "      const float t = dk_obj_step * c_misc[0], tq = 0.5f * t * (t + c_misc[0]);  // d v_k / d a, d pos_k / d a\n"
      "#pragma unroll\n"
      "      for (int q = 0; q < 9; q++) { g[q] = cw[CS_OV + q]; g[9 + q] = cw[CS_OV + 9 + q] + t * cw[CS_OV + q]; }\n"
      "      if (oe >= 0 && t > 0.f) {  // the slot's motion within the step through the contact geometry\n"
-     "        const float *ov = obj_vel(oe), *ob = dk_obj + 15 * oe, *X = s.X[c_gbody[PG2(pair)]];\n"
+     "        const float *ob = dk_obj + 15 * oe, *X = s.X[c_gbody[PG2(pair)]];\n"
      "        float xs[3], ts[3], r[3], u[3];\n"
      "        for (int i = 0; i < 3; i++) { xs[i] = cw[CS_OV + 18 + i] - cw[18 + i]; r[i] = X[i] - ob[i]; }\n"
      "        cross(r, cw + 18, u);\n"
      "        for (int i = 0; i < 3; i++) ts[i] = cw[CS_OV + 21 + i] - cw[21 + i] - u[i];\n"
-     "        const float w0[3] = {ov[3] - t * ov[12], ov[4] - t * ov[13], ov[5] - t * ov[14]};  // the step's w\n"
-     "        const float ph[3] = {t * w0[0], t * w0[1], t * w0[2]}, th2 = dot3(ph, ph), th = sqrtf(th2);\n"
-     "        const float ca = th < 1e-3f ? 0.5f - th2 / 24.f : (1.f - cosf(th)) / th2;\n"
-     "        const float cb3 = th < 1e-3f ? 1.f / 6.f - th2 / 120.f : (th - sinf(th)) / (th2 * th);\n"
-     "        float a1[3], a2[3];\n"
-     "        cross(ph, ts, a1);\n"
-     "        cross(ph, a1, a2);\n"
-     "        for (int i = 0; i < 3; i++) {\n"
-     "          const float jt = ts[i] - ca * a1[i] + cb3 * a2[i];\n"
-     "          g[i] -= t * xs[i]; g[9 + i] -= tq * xs[i]; g[3 + i] -= t * jt; g[12 + i] -= tq * jt;\n"
-     "        }\n"
+     "        for (int i = 0; i < 3; i++) { g[i] -= t * xs[i]; g[9 + i] -= tq * xs[i]; }\n"
+     "        obj_rotation_vjp(oe, c_misc[0], ts, g);\n"
      "      }\n"
      "      unsigned om = __ballot_sync(0xffffffffu, oe >= 0);\n"
      "      while (om) {  // slot by slot (uniform: om is the warp's)\n"
@@ -763,7 +776,7 @@ def _apply(src, hooks, what):
 def step_source(src, terrain, m=None):
     """The forest's STEP_DEVICE + STEP_KERNEL (src) with the terrain's device code and hooks (m: the model, for box
     robot geoms' CCD text, box_ccd_device)."""
-    dev = device_text(src)
+    dev = device_text(src, m)
     if m is not None and has_box_geoms(m, terrain):
         dev = box_ccd_device(m) + dev
     if _cfg(terrain).object_velocity:
@@ -894,12 +907,20 @@ def object_hooks(src, hooks, terrain, m=None):
     return src
 
 
+ADJ_TERRAIN_SLOT = (
+    """    const int pair = e & 0xFFFFu, slot = e >> 16, dim = on ? PDIM(pair) : 0;""",
+    """    const unsigned x = on ? (s.telem[c >> 1] >> (16 * (c & 1))) & 0xFFFFu : 0u;  // (terrain: the element)
+    const int pair = e & 0xFFFFu, slot = (int)(e >> 16 | x << 8), dim = on ? PDIM(pair) : 0;""",
+)
+
+
 def _adj_hooks():
     from nablaengine.dual import DUAL_DEVICE
     from nablaengine.g1_engine import adjoint as g1_adj, adjoint_contact as g1_ac
+    from nablaengine import terrain_native
     return (
         ("// adj_contact_geom for contact (pair, slot) of the engine's pair table",
-         DUAL_DEVICE + g1_adj.capbox_dual_source() + g1_adj.CBTER_DIR_VJP_TREE + g1_ac.TERRAIN_DEVICE.lstrip("\n")
+         DUAL_DEVICE + g1_adj.capbox_dual_source() + g1_adj.CBTER_DIR_VJP_TREE + terrain_native.adjoint() + g1_ac.TERRAIN_DEVICE.lstrip("\n")
          + "\n// adj_contact_geom for contact (pair, slot) of the engine's pair table"),
         ("  if (!cot) return br;\n  const float* pb = cot + 1;\n",
          "  if (!cot) return br;\n" + g1_adj.ADJ_CAPBOX_DUAL_TREE + "  const float* pb = cot + 1;\n"),
@@ -920,9 +941,7 @@ def _adj_hooks():
          """  for (int i = lane; i < MAXCON; i += 32) s.con[i] = __float_as_uint(__ldcs(rec + OFF_CON + i));
   for (int i = lane; i < (MAXCON + 1) / 2; i += 32) s.telem[i] = __float_as_uint(__ldcs(rec + OFF_TELEM + i));
 """),
-        ("""    const int pair = e & 0xFFFFu, slot = e >> 16, dim = on ? PDIM(pair) : 0;""",
-         """    const unsigned x = on ? (s.telem[c >> 1] >> (16 * (c & 1))) & 0xFFFFu : 0u;  // (terrain: the element)
-    const int pair = e & 0xFFFFu, slot = (int)(e >> 16 | x << 8), dim = on ? PDIM(pair) : 0;"""),
+        ADJ_TERRAIN_SLOT,
     )
 
 

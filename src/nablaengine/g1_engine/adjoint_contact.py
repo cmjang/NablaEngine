@@ -484,7 +484,9 @@ __device__ __noinline__ int adj_terrain_geom(int slot, unsigned aux, int gt, con
                                              const float* q2, float* dist, float* pos, float* fr, float* nu,
                                              const float* cot, float* gb) {
   const int k = slot & 255, e = slot >> 8, nbox = g_ter.grid ? int(g_ter.grid[5]) : 0;
-  const bool box = e < nbox || e >= OBJ_E0;  // a terrain box or a per-world object slot (ter_box)
+  const bool box = terrain_is_box(e);
+  if (!box && (e >= OBJ_E0 || e >= nbox + int(g_ter.grid[6])))
+    return adj_terrain_round(e, k, aux, gt, sz, p2, q2, dist, pos, fr, nu, cot, gb);
   *nu = __int_as_float(0x7f800000);
   if (cot)
     for (int t = 0; t < 12; t++) gb[t] = 0.f;

@@ -248,11 +248,11 @@ def engine_text(m, foot_pairs, com_body, max_contacts=None, max_rows=None, terra
 
 def terrain_unit(prefix, ter):
     """The unit's terrain upload entry <prefix>_set_terrain (jax_ffi.set_terrain / torch_ffi.set_terrain's pointers;
-    with TerrainConfig.terrain_material also the elements' materials, the 9th pointer)."""
+    with TerrainConfig.terrain_material also the elements' materials, the 11th pointer)."""
     tu = TERRAIN_UNIT.replace("@PFX@", prefix)
     if getattr(ter[0], "terrain_material", False):
         tu = tu.replace("  cudaSetDevice(old);\n", "  if (e == cudaSuccess) e = cudaMemcpyToSymbol(g_tmat, "
-                        "(const void* const*)p + 8, sizeof(const float*));\n  cudaSetDevice(old);\n")
+                        "(const void* const*)p + 10, sizeof(const float*));\n  cudaSetDevice(old);\n")
     return tu
 
 

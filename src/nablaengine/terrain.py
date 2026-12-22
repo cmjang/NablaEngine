@@ -1,8 +1,17 @@
-"""Terrain for the engine: static boxes and heightfields shared by every world."""
-from dataclasses import dataclass, field
+"""Terrain for the engine: shared static geometry and per-world kinematic slots."""
+from dataclasses import dataclass, field, fields
 
 import mujoco
 import numpy as np
+
+from nablaengine.g1_engine.mesh_tables import MESH_LAYOUT, mesh_tables
+
+# Shared by both CUDA uploaders and the generated TerrainPtrs declaration.
+TERRAIN_ABI = 5  # adds local mesh bounds after the ABI 4 grid prefix
+MESH_CAPACITY = 64  # per polygon / vertex fan, not the size of a hull
+DEVICE_ORDER = ("boxes", "hf_head", "hf_int", "hf_data", "grid", "cell_start", "cell_items", "elem_cell",
+                "capsules", "cylinders", "material", "spheres", "ellipsoids", "meshes",
+                *(name for name, _, _ in MESH_LAYOUT))
 
 BOX_WORDS = 15
 HF_WORDS = 16
@@ -96,10 +105,71 @@ def sand_fields(k=1.0, s_max=0.0, yield_force=0.0, rate=0.0):
     return v.astype(np.float32)
 
 
+# Slot size encoding (terrain_native.terrain_object_type). Keep every legacy
+# box and the motion/material offsets unchanged. A negative last word tags
+# shapes with <= 2 parameters. Ellipsoids need three, so negate radius y.
+def _object(pos, rot, size):
+    return np.concatenate([np.asarray(pos, np.float32).reshape(3), np.asarray(rot, np.float32).reshape(9),
+                           np.asarray(size, np.float32).reshape(3)])
+
+
 def box_object(pos, rot, half):
-    """One object slot (OBJ_WORDS,) from a position, a rotation matrix (3, 3) and half sizes (NumPy)."""
-    return np.concatenate([np.asarray(pos, np.float32), np.asarray(rot, np.float32).reshape(9),
-                           np.asarray(half, np.float32)])
+    """One slot from a position, a rotation matrix (3, 3) and half sizes (NumPy)."""
+    return _object(pos, rot, half)
+
+
+def _round_object(pos, rot, radius, half_length, kind):
+    if not (np.isfinite(radius) and radius > 0 and np.isfinite(half_length) and half_length >= 0):
+        raise ValueError("Expected finite positive radius and nonnegative half_length")
+    return _object(pos, rot, (radius, half_length, -kind))
+
+
+def sphere_object(pos, rot, radius):
+    """Sphere slot. Rotation sets the local frame for surface motion."""
+    return _round_object(pos, rot, radius, 0, 1)
+
+
+def capsule_object(pos, rot, radius, half_length):
+    """Capsule slot along local Z. half_length excludes the hemispheres."""
+    return _round_object(pos, rot, radius, half_length, 2)
+
+
+def cylinder_object(pos, rot, radius, half_length):
+    """Cylinder slot along local Z."""
+    return _round_object(pos, rot, radius, half_length, 5)
+
+
+def ellipsoid_object(pos, rot, radii):
+    """Ellipsoid slot with local X, Y and Z radii."""
+    r = np.asarray(radii, np.float32).reshape(3)
+    if not (np.isfinite(r).all() and (r > 0).all()):
+        raise ValueError("Expected three finite positive radii")
+    return _object(pos, rot, (r[0], -r[1], r[2]))
+
+
+def _mesh_pose(pos, rot):
+    p = np.asarray(pos, np.float64).reshape(3)
+    R = np.eye(3) if rot is None else np.asarray(rot, np.float64).reshape(3, 3)
+    if (not np.isfinite(p).all() or not np.allclose(R.T @ R, np.eye(3), atol=1e-6)
+            or np.linalg.det(R) <= 0):
+        raise ValueError("Expected a finite position and a proper rotation matrix")
+    return p, R
+
+
+def mesh_object(pos, rot, mesh_id):
+    """Convex hull at the compiled geom pose, indexed in Terrain.mesh_data["c_gmesh"].
+
+    Use Terrain.mesh_templates or reuse a static mesh by its index in Terrain.meshes.
+    For decomposed bodies, supply one slot per hull at its own world pose.
+    """
+    if not isinstance(mesh_id, (int, np.integer)) or not 0 <= mesh_id < 2**24:
+        raise ValueError("mesh_id must be a nonnegative integer below 2**24")
+    return _object(pos, rot, (1, mesh_id, -6))
+
+
+def absent_object():
+    """An inactive slot, compatible with zero-filled legacy box arrays."""
+    return np.zeros(OBJ_WORDS, np.float32)
 
 
 @dataclass
@@ -111,9 +181,9 @@ class TerrainConfig:
     cap_points: heightfield samples per capsule; mode: heightfield contacts, "analytic"
     (sample points against the triangle below) or "native" (MuJoCo's prisms, each measured
     exactly, at most 4 contacts per geom and heightfield: step.py, TERRAIN_HF_NATIVE); maxcon: contact capacity per
-    world (None: the model's, step.maxcon); objects: per-world box slots (OBJ_WORDS floats each: pos, rot row major, half
-    sizes; half size 0 = absent) given with each step after the COM offset, com (B, 3 + OBJ_WORDS objects): kinematic
-    obstacles / targets whose poses the caller sets per world at any step (no recompilation), colliding with the same
+    world (None: the model's, step.maxcon); objects: per-world kinematic slots (OBJ_WORDS floats each: pos, rot row major,
+    encoded size, see the *_object helpers, zero = absent) given with each step after the COM offset. The caller sets
+    their poses and shapes per world at any step (no recompilation). They collide with the same
     robot geoms as the terrain (pack_com); object_velocity (forest engine): each slot also has motion words
     (OBJ_VEL_WORDS, pack_com's velocities, slot_velocity): v, w the slot's rigid velocity (world frame, v at its
     position), s a surface velocity in the slot's frame, a, al the rigid motion's accelerations, sd the rate of s.
@@ -211,15 +281,109 @@ class Terrain:
     hf_int: np.ndarray = field(default_factory=lambda: np.zeros((0, HF_INTS), np.int64))
     hf_data: np.ndarray = field(default_factory=lambda: np.zeros(0))
     material: np.ndarray = None
+    # Appended to preserve the original positional constructor. Each row is
+    # position (3), row-major rotation (9), MuJoCo size (radius, half-length, 0).
+    capsules: np.ndarray = field(default_factory=lambda: np.zeros((0, BOX_WORDS)))
+    cylinders: np.ndarray = field(default_factory=lambda: np.zeros((0, BOX_WORDS)))
+
+    spheres: np.ndarray = field(default_factory=lambda: np.zeros((0, BOX_WORDS)))
+    ellipsoids: np.ndarray = field(default_factory=lambda: np.zeros((0, BOX_WORDS)))
+    # Mesh rows are compiled poses and geom_size. mesh_data uses the engines'
+    # MESH_LAYOUT: c_gmesh maps instances to shared assets, c_mvert is local,
+    # c_mgraph contains hull adjacency, c_mp* are faces and incidence lists.
+    meshes: np.ndarray = field(default_factory=lambda: np.zeros((0, BOX_WORDS)))
+    mesh_data: dict = field(default_factory=dict)
+
+    @property
+    def counts(self):
+        """Element counts in grid, material, and add_to_spec order."""
+        return tuple(map(len, (self.boxes, self.hf_head, self.capsules, self.cylinders,
+                               self.spheres, self.ellipsoids, self.meshes)))
+
+    @staticmethod
+    def from_hulls(hulls, *, pos=(0, 0, 0), rot=None, maxhullvert=None):
+        """Compile convex vertex clouds in a common source frame via MuJoCo."""
+        p, R = _mesh_pose(pos, rot)
+        quat = np.empty(4)
+        mujoco.mju_mat2Quat(quat, R.ravel())
+        spec = mujoco.MjSpec()
+        for i, points in enumerate(hulls):
+            v = np.asarray(points, dtype=np.float64)
+            if v.ndim != 2 or v.shape[1] != 3 or len(v) < 4 or not np.isfinite(v).all():
+                raise ValueError("Expected at least four finite mesh vertices (N, 3)")
+            # Keep local coordinates small before conversion to MuJoCo floats.
+            center = (v.min(0) + v.max(0)) / 2
+            name = f"hull{i}"
+            mesh = spec.add_mesh(name=name, uservert=(v - center).ravel().tolist())
+            if maxhullvert is not None:
+                mesh.maxhullvert = maxhullvert
+            spec.worldbody.add_geom(type=mujoco.mjtGeom.mjGEOM_MESH, meshname=name,
+                                    pos=(p + R @ center).tolist(), quat=quat.tolist())
+        return Terrain.from_model(spec.compile())
+
+    def mesh_slots(self, pos=(0, 0, 0), rot=None):
+        """Return template-only terrain and (K, 15) slots for this terrain's meshes.
+
+        Apply the given rigid transform to each compiled pose, including
+        MuJoCo's per-hull centering and principal-axis rotation.
+        """
+        if not 0 < len(self.meshes) <= MAX_OBJECTS:
+            raise ValueError(f"mesh_slots needs 1..{MAX_OBJECTS} mesh instances")
+        p, R = _mesh_pose(pos, rot)
+        slots = [mesh_object(p + R @ row[:3], R @ row[3:12].reshape(3, 3), i)
+                 for i, row in enumerate(self.meshes)]
+        return Terrain(mesh_data=self.mesh_data), np.stack(slots)
+
+    @staticmethod
+    def mesh_fields(m, d, geoms):
+        """Terrain constructor arguments for selected compiled convex mesh instances."""
+        if not len(geoms):
+            return {}
+        return dict(meshes=np.column_stack((d.geom_xpos[geoms], d.geom_xmat[geoms], m.geom_size[geoms])),
+                    mesh_data=Terrain.mesh_templates(m, geoms).mesh_data)
+
+    @staticmethod
+    def mesh_templates(m, geoms):
+        """Build a template-only terrain from compiled mesh geom IDs, in mesh_id order.
+
+        Mesh vertices are in MuJoCo's compiled local frame. Use geom_xpos and
+        geom_xmat for the corresponding world pose, including asset centering.
+        No instances enter the static grid. Repeated assets share hull data.
+        """
+        geoms = np.asarray(geoms).reshape(-1)
+        if not len(geoms):
+            return Terrain()
+        if (geoms.dtype.kind not in "iu" or np.any(geoms < 0) or np.any(geoms >= m.ngeom)
+                or np.any(m.geom_type[geoms] != mujoco.mjtGeom.mjGEOM_MESH)):
+            raise ValueError("mesh_templates expects mesh geom IDs")
+        tables = mesh_tables(m, geoms)
+        arrays = {key: np.asarray(tables["arrays"][key], np.int32 if kind == "i" else np.float32)
+                  for key, kind, _ in MESH_LAYOUT}
+        if np.any(arrays["c_mpnum"] <= 0):
+            raise ValueError("Terrain meshes need compiled convex hull polygons")
+        return Terrain(mesh_data=arrays)
+
+    def _vertices(self, asset):
+        t = self.mesh_data
+        va, vn = t["c_mvadr"][asset], t["c_mvnum"][asset]
+        verts = t["c_mvert"].reshape(-1, 3)[va:va + vn]
+        ga = t["c_mgadr"][asset]
+        if ga < 0 or vn < 10:
+            return verts
+        # MuJoCo can limit a hull to a subset of the source vertices.
+        graph = t["c_mgraph"][ga:]
+        n = graph[0]
+        return verts[graph[2+n:2+2*n]]
 
     @staticmethod
     def from_model(m, d=None):
-        """The static box and hfield geoms of MjModel m: those of the world body and of bodies welded to it (mjlab's
+        """The finite static geoms of MjModel m: those of the world body and of bodies welded to it (mjlab's
         "terrain" body; poses from mj_kinematics on d, or a fresh MjData)."""
         if d is None:
             d = mujoco.MjData(m)
             mujoco.mj_kinematics(m, d)
         boxes, head, ints, data = [], [], [], []
+        capsules, cylinders, spheres, ellipsoids, meshes = [], [], [], [], []
         adr = 0
         for g in range(m.ngeom):
             if m.body_weldid[m.geom_bodyid[g]] != 0:
@@ -228,6 +392,15 @@ class Terrain:
             pos, rot = d.geom_xpos[g].copy(), d.geom_xmat[g].copy()
             if t == mujoco.mjtGeom.mjGEOM_BOX:
                 boxes.append(np.concatenate([pos, rot, m.geom_size[g]]))
+            elif t in (mujoco.mjtGeom.mjGEOM_CAPSULE, mujoco.mjtGeom.mjGEOM_CYLINDER):
+                rows = capsules if t == mujoco.mjtGeom.mjGEOM_CAPSULE else cylinders
+                rows.append(np.concatenate([pos, rot, m.geom_size[g]]))
+            elif t == mujoco.mjtGeom.mjGEOM_SPHERE:
+                spheres.append(np.r_[pos, rot, m.geom_size[g, 0], 0., 0.])
+            elif t == mujoco.mjtGeom.mjGEOM_ELLIPSOID:
+                ellipsoids.append(np.r_[pos, rot, m.geom_size[g]])
+            elif t == mujoco.mjtGeom.mjGEOM_MESH:
+                meshes.append(g)
             elif t == mujoco.mjtGeom.mjGEOM_HFIELD:
                 h = int(m.geom_dataid[g])
                 nrow, ncol = int(m.hfield_nrow[h]), int(m.hfield_ncol[h])
@@ -236,7 +409,11 @@ class Terrain:
                 ints.append([nrow, ncol, adr, 0])
                 data.append(m.hfield_data[a:a + nrow * ncol])
                 adr += nrow * ncol
-        t = Terrain()
+        t = Terrain(capsules=np.asarray(capsules, np.float64).reshape(-1, BOX_WORDS),
+                    cylinders=np.asarray(cylinders, np.float64).reshape(-1, BOX_WORDS),
+                    spheres=np.asarray(spheres, np.float64).reshape(-1, BOX_WORDS),
+                    ellipsoids=np.asarray(ellipsoids, np.float64).reshape(-1, BOX_WORDS),
+                    **Terrain.mesh_fields(m, d, meshes))
         if boxes:
             t.boxes = np.asarray(boxes, np.float64)
         if head:
@@ -246,17 +423,18 @@ class Terrain:
 
     def save(self, path):
         """Write the terrain to an .npz file (load() reads it back)."""
-        np.savez(path, boxes=self.boxes, hf_head=self.hf_head, hf_int=self.hf_int, hf_data=self.hf_data,
-                 **({"material": self.material} if self.material is not None else {}))
+        arrays = {f.name: getattr(self, f.name) for f in fields(self)
+                  if f.name != "mesh_data" and getattr(self, f.name) is not None}
+        np.savez(path, **arrays, **self.mesh_data)
 
     @staticmethod
     def load(path):
-        z = np.load(path)
-        return Terrain(boxes=z["boxes"], hf_head=z["hf_head"], hf_int=z["hf_int"], hf_data=z["hf_data"],
-                       material=z["material"] if "material" in z.files else None)
+        with np.load(path, allow_pickle=False) as z:
+            arrays = {f.name: z[f.name] for f in fields(Terrain) if f.name != "mesh_data" and f.name in z}
+            return Terrain(**arrays, mesh_data={key: z[key] for key, _, _ in MESH_LAYOUT if key in z})
 
     def add_to_spec(self, spec, prefix="ter"):
-        """Add the terrain to an MjSpec's world body as box and hfield geoms (the reverse of from_model, e.g. for a
+        """Add the terrain to an MjSpec's world body as native primitive and hfield geoms (the reverse of from_model, e.g. for a
         MuJoCo / MuJoCo Warp reference scene); returns the geom names."""
         import mujoco
         names = []
@@ -276,10 +454,35 @@ class Terrain:
             mujoco.mju_mat2Quat(q, np.asarray(h[3:12], np.float64))
             wb.add_geom(name=n, type=mujoco.mjtGeom.mjGEOM_HFIELD, hfieldname=n, pos=h[:3].tolist(), quat=q.tolist())
             names.append(n)
+        for kind, rows, geom_type in (
+            ("capsule", self.capsules, mujoco.mjtGeom.mjGEOM_CAPSULE),
+            ("cylinder", self.cylinders, mujoco.mjtGeom.mjGEOM_CYLINDER),
+            ("sphere", self.spheres, mujoco.mjtGeom.mjGEOM_SPHERE),
+            ("ellipsoid", self.ellipsoids, mujoco.mjtGeom.mjGEOM_ELLIPSOID),
+        ):
+            for i, b in enumerate(rows):
+                q = np.zeros(4)
+                mujoco.mju_mat2Quat(q, np.asarray(b[3:12], np.float64))
+                n = f"{prefix}_{kind}{i}"
+                wb.add_geom(name=n, type=geom_type, size=b[12:15].tolist(),
+                            pos=b[:3].tolist(), quat=q.tolist())
+                names.append(n)
+        assets = {}
+        for i, b in enumerate(self.meshes):
+            asset = self.mesh_data["c_gmesh"][i]
+            if asset not in assets:
+                assets[asset] = f"{prefix}_hull{asset}"
+                spec.add_mesh(name=assets[asset], uservert=self._vertices(asset).ravel().tolist())
+            q = np.zeros(4)
+            mujoco.mju_mat2Quat(q, np.asarray(b[3:12], np.float64))
+            n = f"{prefix}_mesh{i}"
+            wb.add_geom(name=n, type=mujoco.mjtGeom.mjGEOM_MESH, meshname=assets[asset],
+                        pos=b[:3].tolist(), quat=q.tolist())
+            names.append(n)
         return names
 
     def _material_rows(self):
-        n = len(self.boxes) + len(self.hf_head)
+        n = sum(self.counts)
         if self.material is None:
             return None
         a = np.asarray(self.material, np.float32)
@@ -287,14 +490,14 @@ class Terrain:
             raise ValueError(f"Terrain.material: rows of {TER_MAT_WORDS} words (terrain_material) or "
                              f"{TER_MAT_SAND_WORDS} (with the sand fields), got shape {a.shape}")
         if len(a) != n:
-            raise ValueError(f"Terrain.material: {len(a)} rows for {n} elements (the boxes, then the heightfields)")
+            raise ValueError(f"Terrain.material: {len(a)} rows for {n} elements (boxes, heightfields, capsules, cylinders, spheres, ellipsoids, meshes)")
         if a.shape[1] == TER_MAT_WORDS:
             a = np.concatenate([a, np.zeros((n, TER_SAND_WORDS), np.float32)], 1)
         return a
 
     def material_array(self):
         """(n elements, TER_MAT_WORDS) float32: Terrain.material's material words, mode 0 (none) where it is None."""
-        n = len(self.boxes) + len(self.hf_head)
+        n = sum(self.counts)
         a = self._material_rows()
         if a is None:
             return np.zeros((n, TER_MAT_WORDS), np.float32)
@@ -306,7 +509,7 @@ class Terrain:
     def sand_array(self):
         """(n elements, TER_SAND_WORDS) float32: the elements' sand fields (k, s_max, F_y, rate); 0 (hard ground) for
         8-word rows or material None."""
-        n = len(self.boxes) + len(self.hf_head)
+        n = sum(self.counts)
         a = self._material_rows()
         if a is None:
             return np.zeros((n, TER_SAND_WORDS), np.float32)
@@ -326,7 +529,7 @@ class Terrain:
         return np.ascontiguousarray(np.concatenate([mat, self.sand_array()], 1).astype(np.float32))
 
     def element_aabbs(self):
-        """(n, 4) xmin, ymin, xmax, ymax of the elements: the boxes, then the heightfields."""
+        """(n, 4) xmin, ymin, xmax, ymax of the elements: boxes, heightfields, capsules, cylinders, spheres, ellipsoids, meshes."""
         out = []
         for b in self.boxes:
             R, hs = b[3:12].reshape(3, 3), b[12:15]
@@ -336,13 +539,35 @@ class Terrain:
             R, sz = h[3:12].reshape(3, 3), h[12:16]
             ext = np.abs(R[:2, :2]) @ sz[:2]
             out.append([h[0] - ext[0], h[1] - ext[1], h[0] + ext[0], h[1] + ext[1]])
+        for rows, capsule in ((self.capsules, True), (self.cylinders, False)):
+            for b in rows:
+                axis = b[3:12].reshape(3, 3)[:, 2]
+                radius, half = b[12:14]
+                ext = half * np.abs(axis)
+                ext += radius if capsule else radius * np.sqrt(np.maximum(0.0, 1.0 - axis * axis))
+                out.append([b[0] - ext[0], b[1] - ext[1], b[0] + ext[0], b[1] + ext[1]])
+        for rows, sphere in ((self.spheres, True), (self.ellipsoids, False)):
+            for b in rows:
+                radii = b[12] if sphere else b[12:15]
+                ext = np.linalg.norm(b[3:12].reshape(3, 3)[:2] * radii, axis=1)
+                out.append(np.r_[b[:2] - ext, b[:2] + ext])
+        for i, b in enumerate(self.meshes):
+            v = self._vertices(self.mesh_data["c_gmesh"][i])
+            xy = b[:2] + v @ b[3:12].reshape(3, 3)[:2].T
+            out.append(np.r_[xy.min(0), xy.max(0)])
         return np.asarray(out, np.float64).reshape(-1, 4)
 
     def pack(self, cell=1.0):
-        """Device arrays: boxes float32 (nbox, 15), heightfield headers float32 (nhf, 16) and ints int32 (nhf, 4), data
-        float32, and the broad-phase grid: grid float32 [x0, y0, 1 / cell, nx, ny, nbox], cell_start int32 (nx ny + 1),
-        cell_items int32 (element index: box i, or nbox + heightfield j), elem_cell int32 (n, 2): the element's first
-        cell (cx, cy)."""
+        """Float32 poses, integer tables and XY grid in counts order.
+        Preserve the six- or nine-word grid for scenes using the original types.
+        """
+        if not np.isfinite(cell) or cell <= 0:
+            raise ValueError("Terrain.pack: cell must be finite and positive")
+        if len(self.meshes) > len(self.mesh_data.get("c_gmesh", ())):
+            raise ValueError("Terrain.meshes must have one c_gmesh index per instance")
+        for key in ("c_mpvnum", "c_mpmnum"):
+            if max(self.mesh_data.get(key, ()), default=0) > MESH_CAPACITY:
+                raise ValueError(f"Terrain mesh polygon or vertex degree exceeds {MESH_CAPACITY}")
         aabb = self.element_aabbs()
         nbox = len(self.boxes)
         if len(aabb) >= OBJ_E0:
@@ -367,11 +592,21 @@ class Terrain:
         start = np.zeros(nx * ny + 1, np.int32)
         start[1:] = np.cumsum([len(x) for x in lists])
         items = np.asarray([e for x in lists for e in x] or [0], np.int32)
-        return dict(boxes=np.asarray(self.boxes, np.float32).reshape(-1, BOX_WORDS),
+        tables = {key: np.asarray(self.mesh_data.get(key, ()), np.int32 if kind == "i" else np.float32)
+                  for key, kind, _ in MESH_LAYOUT}
+        return dict(**tables,
+                    spheres=np.asarray(self.spheres, np.float32).reshape(-1, BOX_WORDS),
+                    ellipsoids=np.asarray(self.ellipsoids, np.float32).reshape(-1, BOX_WORDS),
+                    meshes=np.asarray(self.meshes, np.float32).reshape(-1, BOX_WORDS),
+                    boxes=np.asarray(self.boxes, np.float32).reshape(-1, BOX_WORDS),
+                    capsules=np.asarray(self.capsules, np.float32).reshape(-1, BOX_WORDS),
+                    cylinders=np.asarray(self.cylinders, np.float32).reshape(-1, BOX_WORDS),
                     hf_head=np.asarray(self.hf_head, np.float32).reshape(-1, HF_WORDS),
                     hf_int=np.asarray(self.hf_int, np.int32).reshape(-1, HF_INTS),
                     hf_data=np.asarray(self.hf_data, np.float32).reshape(-1),
-                    grid=np.asarray([x0, y0, 1.0 / cell, nx, ny, nbox], np.float32),
+                    grid=np.asarray([x0, y0, 1.0 / cell, nx, ny, nbox] +
+                                    (list(self.counts[1:]) if any(self.counts[4:]) else list(self.counts[1:4])
+                                     if len(self.capsules) or len(self.cylinders) else []), np.float32),
                     cell_start=start, cell_items=items, elem_cell=first.reshape(-1, 2),
                     material=self.material_array(), sand=self.sand_array())
 
@@ -422,3 +657,55 @@ def robot_terrain_geoms(m, foot_pairs, which):
             raise ValueError("TerrainConfig.geoms: " + ", ".join(repr(m.geom(g).name or g) for g in sorted(missing))
                              + " without a floor pair (a terrain geom takes its floor pair's contact parameters)")
     return out
+
+
+def device_pack(terrain, cell=1.0):
+    """Device ABI: grid header, mesh template count and bounds, and rows with cached wxyz quaternions.
+
+    The public pack/serialization format remains compatible with legacy terrain.
+    """
+    packed = terrain.pack(cell)
+    # Mesh IDs address c_gmesh, including templates without a static instance.
+    # Bound around the compiled local origin, even for asymmetric hulls.
+    # Use the same support set as CCD (including MuJoCo's reduced hulls).
+    # geom_size alone loses the offset of an asymmetric local AABB.
+    vertices = [terrain._vertices(i) for i in range(len(packed["c_mvadr"]))]
+    radii = np.asarray([np.linalg.norm(v, axis=1).max() for v in vertices])
+    bounds = np.asarray([np.concatenate((v.min(0), v.max(0))) for v in vertices])
+    ids = packed["c_gmesh"]
+    if len(ids) > 2**24 or np.any(ids < 0) or np.any(ids >= len(radii)):
+        raise ValueError("Invalid terrain mesh template indices")
+    # Append six words per template after the ABI 4 radii so older artifacts
+    # can still read the same prefix. Both static instances and slots index ids.
+    packed["grid"] = np.r_[packed["grid"][:6], terrain.counts[1:], len(ids),
+                           radii[ids], bounds[ids].ravel()].astype(np.float32)
+    for name in ("capsules", "cylinders", "spheres", "ellipsoids", "meshes"):
+        rows = packed[name]
+        if name == "spheres":
+            rows = rows.copy()
+            rows[:, 13:15] = 0
+        if name == "ellipsoids" and np.any(rows[:, 12:15] <= 0):
+            raise ValueError("Terrain.ellipsoids: all three radii must be positive")
+        if not np.isfinite(rows).all() or np.any(rows[:, 12] <= 0) or np.any(rows[:, 13] < 0):
+            raise ValueError(f"Terrain.{name}: finite rows, positive radii and nonnegative half lengths required")
+        out = np.zeros((len(rows), 19), np.float32)
+        out[:, :15] = rows
+        for i, row in enumerate(rows):
+            R = row[3:12].reshape(3, 3).astype(np.float64)
+            # Largest quaternion component avoids division near a half turn.
+            diag = np.r_[1 + np.trace(R), 1 + 2*np.diag(R) - np.trace(R)]
+            k = int(np.argmax(diag))
+            q = np.zeros(4)
+            q[k] = .5*np.sqrt(max(diag[k], 0))
+            den = 4*q[k]
+            if k == 0:
+                q[1:] = [R[2,1]-R[1,2], R[0,2]-R[2,0], R[1,0]-R[0,1]]
+                q[1:] /= den
+            else:
+                a, b, c = k-1, k%3, (k+1)%3
+                q[0] = (R[c,b]-R[b,c])/den
+                q[b+1] = (R[b,a]+R[a,b])/den
+                q[c+1] = (R[c,a]+R[a,c])/den
+            out[i, 15:] = q / np.linalg.norm(q)
+        packed[name] = out
+    return packed

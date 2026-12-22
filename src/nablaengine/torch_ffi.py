@@ -9,6 +9,7 @@ import threading
 from pathlib import Path
 
 import numpy as np
+from nablaengine.terrain import DEVICE_ORDER, TERRAIN_ABI
 
 ITERATIONS, SUBSTEPS, CLAMP_KV, NORMAL = 10, 4, 0, 3
 CLAMP_SOFT, GRAD_DECAY = 0.2, 1.0
@@ -23,7 +24,7 @@ UPLOAD_ERR_FUSED_SMEM = -2
 VARIANTS = tuple((kv, n) for kv in (0, 1, 2) for n in (0, 1, 2, 3))
 FWD_UNIT = "dk_fwd"
 ARTIFACT_VERSION = 1
-SOURCES = ("cuda.py", "jax_ffi.py", "torch_ffi.py", "fixtures.py", "engines.py", "ccd.py", "terrain.py",
+SOURCES = ("cuda.py", "jax_ffi.py", "torch_ffi.py", "fixtures.py", "engines.py", "ccd.py", "terrain.py", "terrain_native.py",
            "g1_engine/*.py", "forest_engine/*.py",
            "model/*.py")
 
@@ -251,7 +252,7 @@ def build(arch, model_dir=None, model=None, foot_pairs=None, set_current=True, t
     meta = dict(artifact_version=ARTIFACT_VERSION, engine=E.name, adj_stage=jax_ffi.adj_stage(E, m),
                 com_layout=jax_ffi.com_layout(m, terrain, params), com_body=com, library=path.name, consts=stem.with_suffix(".npy").name, key=key,
                 arch=arch, version=nablaengine.__version__, sources_sha256=sources_sha256(),
-                terrain=terrain.key() if terrain is not None else None,
+                terrain=terrain.key() if terrain is not None else None, terrain_abi=TERRAIN_ABI,
                 terrain_geoms=tgeoms if terrain is not None else None,
                 com_words=(((g1_step.com_words(m) if E.forest else 3) + (terrain.com_words() - 3 if terrain is not None else 0))
                            + params.width(m.nv)),
@@ -299,6 +300,10 @@ def _stale(js, arch):
     meta = json.loads(js.read_text())
     if meta.get("artifact_version") != ARTIFACT_VERSION:
         return f"artifact version {meta.get('artifact_version')}, this module reads {ARTIFACT_VERSION}"
+    # The v5 uploader supplies the entire v4 prefix. Older runtimes must
+    # reject v5 kernels because they would omit the mesh bounds suffix.
+    if meta.get("terrain") and meta.get("terrain_abi") not in (4, TERRAIN_ABI):
+        return "terrain device ABI changed: rebuild the terrain artifact"
     if meta["arch"] != arch:
         return f"built for {meta['arch']}, the GPU is {arch}"
     if not (js.parent / meta["library"]).exists() or not (js.parent / meta["consts"]).exists():
@@ -429,18 +434,19 @@ def set_terrain(terrain, device=None, cell=1.0):
     init(dev)
     if "set_terrain" not in _STATE["fns"]:
         raise _err("set_terrain needs a terrain build: init(terrain=TerrainConfig(...))", RuntimeError)
-    packed = terrain.pack(cell)
+    from nablaengine.terrain import device_pack
+    packed = device_pack(terrain, cell)
     from nablaengine import jax_ffi
     jax_ffi._terrain_material_check(packed, _STATE["info"])
     packed["material"] = terrain.material_upload(_STATE["info"].get("terrain"))
     _STATE["terrain_sand"] = packed["sand"]
-    order = ("boxes", "hf_head", "hf_int", "hf_data", "grid", "cell_start", "cell_items", "elem_cell", "material")
+    order = DEVICE_ORDER
     with torch.cuda.device(dev):
         tens = {k: torch.from_numpy(np.ascontiguousarray(packed[k]).reshape(-1)).to(f"cuda:{dev}") for k in order}
         for k in order:
             if tens[k].numel() == 0:
                 tens[k] = torch.zeros(1, dtype=tens[k].dtype, device=f"cuda:{dev}")
-        ptrs = (ctypes.c_void_p * 9)(*[tens[k].data_ptr() for k in order])
+        ptrs = (ctypes.c_void_p * len(order))(*[tens[k].data_ptr() for k in order])
         for f in _STATE["fns"]["set_terrain"]:
             _rc(f(dev, ctypes.cast(ptrs, ctypes.c_void_p)), "the terrain upload")
         torch.cuda.synchronize(dev)

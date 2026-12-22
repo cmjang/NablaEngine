@@ -800,12 +800,141 @@ __device__ void cy_pair(CGeom g1, CGeom g2, Sink& o, CyRec* rec, bool use) {
 """
 
 
-def instantiate(ns, real):
+TERRAIN_CLIP = r"""
+// Robot vs terrain. Only geom 2 can be a mesh. At most one face has
+// more than four vertices, so the intersection has at most NP + 4.
+// Allocate the two workspaces in sibling frames (CUDA reserves the
+// maximum stack over all paths, even on worlds without mesh contacts).
+template<int NP, int ND>
+struct CyBuf {
+  f3 polygon[NP + 4], clipped[NP + 4];
+  int idx1[3], idx2[ND];
+  f3 n1[3], n2[ND], endvert[ND], face1[NP == 16 ? 16 : 4], face2[NP];
+  f3 cdir;
+  int cset;
+};
+"""
+
+TERRAIN_MULTI = r"""
+// A capsule against the interior of a hull face is the common floor case.
+// No face-face pair is possible. If both endpoints survive every plane,
+// polygon clipping just swaps the endpoints once per plane. Keep the
+// original arithmetic, winding, witness ordering and normal tangents.
+// Return -1 for cases requiring the general clipping buffers.
+__device__ __noinline__ int cy_capsule_mesh(int& cset, f3& cdir, const Polytope& pt, int fidx,
+    f3 x1, f3 x2, const CGeom& g1, const CGeom& g2, f3* w1, f3* w2, float* dists) {
+  int fv[3], fi[3], idx[2], res[2];
+  f3 fx[3], normals[2], axis, end, start;
+  face_verts(pt.face[fidx], fv);
+  int dim = cy_feature_dim(fv, pt, 1, fi, fx);
+  if (dim < 2) return -1;  // a single vertex can have more than two incident faces
+  int nn = cy_mesh_normals(dim, fi, g2, normals, idx);
+  cy_capsule_edge_normals(g1, x1, &axis, &end, &start);
+  if (!cy_aligned_face_edge(&axis, 1, normals, nn, x2 - x1, res)) return 1;
+  f3 n = normals[res[1]];
+  const int face = c_mpadr[g2.mesh] + idx[res[1]], nv = c_mpvnum[face];
+  if (nv < 3) return 1;
+  const int last = c_mpvadr[face] + nv - 1, va = c_mvadr[g2.mesh];
+  f3 root = rmul(g2.R, cy_mvert(va + c_mpvert[last])) + g2.pos;
+  f3 a = root;
+  for (int j = 1; j <= nv; j++) {
+    f3 b = j == nv ? root : rmul(g2.R, cy_mvert(va + c_mpvert[last-j])) + g2.pos;
+    f3 plane = cr3(b - a, (a + n) - a);
+    if (!(dt3(start - a, plane) > -1e-10f && dt3(end - a, plane) > -1e-10f)) return -1;
+    a = b;
+  }
+  int nc = 0;
+  for (int i = 0; i < 2; i++) {
+    f3 v = ((nv + i) & 1) ? end : start;
+    if (dt3(v - root, n) <= 0.f) {
+      cy_witness_on_face(v, root, n, -n, w2 + nc, w1 + nc, dists + nc);
+      nc++;
+    }
+  }
+  if (!nc) return 1;
+  cset = 1;
+  cdir = -n;
+  return nc;
+}
+
+template<int NP, int ND>
+__device__ __noinline__ int cy_clip(int& cset, f3& cdir, const Polytope& pt, int fidx, f3 x1, f3 x2,
+                                    const CGeom& g1, const CGeom& g2, f3* w1, f3* w2, float* dists) {
+  CyBuf<NP, ND> mb;
+  int nc = cy_multicontact(mb, pt, fidx, x1, x2, g1, g2, w1, w2, dists);
+  cset = mb.cset;
+  if (cset == 1) cdir = mb.cdir;
+  return nc;
+}
+"""
+
+
+def _terrain_clip():
+    """Specialize multicontact for uploaded terrain, preserving the model-pair source."""
+    template = "template<int NP, int ND>\n"
+    multi = MULTI[:MULTI.index("struct CyBuf")] + TERRAIN_CLIP
+    multi += MULTI[MULTI.index("__device__ int cy_feature_dim"):MULTI.index("__device__ int cy_polygon_clip")]
+    clip = MULTI[MULTI.index("__device__ int cy_polygon_clip"):]
+    # Each clipping plane is used by a single edge iteration. Compute it
+    # there to avoid storing up to 64 normals and offsets with tangents.
+    i = clip.index("  for (int i = 0; i < nface1; i++)")
+    clip = clip[:i] + clip[clip.index("  f3* poly = mb.polygon;", i):]
+    edge = "  for (int e = 0; e < nface1; e++) {"
+    clip = clip.replace(edge, edge + """
+    f3 a = face1[e], b = face1[(e + 1) % nface1];
+    f3 plane = cr3(b - a, (a + n) - a);
+    float offset = dt3(plane, a);""")
+    clip = clip.replace("mb.pnormal[e]", "plane").replace("mb.pdist[e]", "offset")
+    clip = clip.replace("2 * CY_NPOLY", "NP + 4").replace("CyBuf&", "CyBuf<NP, ND>&")
+    head = "__device__ int cy_multicontact("
+    multi += template + clip.replace(head, template + head) + TERRAIN_MULTI
+    i, j = ENTRY.index("  CyBuf mb;"), ENTRY.index("    if (nc < 1)")
+    entry = ENTRY[:i] + """  int cset = 0;
+  f3 cdir;
+  if (midx > -1) {
+    if (g2.type == 6) {
+      nc = g1.type == 2 ? cy_capsule_mesh(cset, cdir, pt, midx, x1, x2, g1, g2, w1, w2, dists) : -1;
+      if (nc < 0) nc = cy_clip<CY_NPOLY, CY_NDEG>(cset, cdir, pt, midx, x1, x2, g1, g2, w1, w2, dists);
+    }
+    else
+      nc = cy_clip<16, 3>(cset, cdir, pt, midx, x1, x2, g1, g2, w1, w2, dists);
+""" + ENTRY[j:].replace("mb.cset", "cset").replace("mb.cdir", "cdir")
+    # EPA uses the per-face projections only up through epa_witness.
+    # Give them a sibling frame to the clip buffers. Only vertices, face
+    # indices and the final witnesses survive into multicontact.
+    i = entry.index("    if (face_rec) {}")
+    j = entry.index("  }\n  if (!(dist < 0.f))", i)
+    solve = """
+__device__ __noinline__ void cy_terrain_epa(Polytope& pt, GJKResult& r, CGeom& g1, CGeom& g2,
+    float tol, bool face_rec, CyRec* rec, bool use, int& midx, float& dist, f3& x1, f3& x2) {
+  f3 projections[CY_EPA_NF];
+  float norms[CY_EPA_NF];
+  pt.face_pr = projections;
+  pt.face_norm2 = norms;
+""" + entry[i:j].replace("      efid = midx;\n", "") + """  pt.face_pr = nullptr;
+  pt.face_norm2 = nullptr;
+}
+"""
+    entry = entry[:i] + """    cy_terrain_epa(pt, r, g1, g2, tol, face_rec, rec, use, midx, dist, x1, x2);
+    efid = midx;
+""" + entry[j:]
+    start = entry.index("// the contacts of convex pair")
+    return multi, entry[:start] + solve + entry[start:]
+
+
+def instantiate(ns, real, extra_outl=(), split_mesh=False):
     """core_text() + MULTI + ENTRY over scalar type real in namespace ns, with its sink (dist, pos, normal, frame) and
     make_frame (step.py's arithmetic without the explicit roundings: the same function); cy_clean(nv, tn): nv, with
-    tn's tangent (sign matched) when real is D1 or DN (dual.dn_device: CY_NT tangents)."""
+    tn's tangent (sign matched) when real is D1 or DN (dual.dn_device: CY_NT tangents).
+    extra_outl names additional functions to keep out of line. split_mesh gives uploaded
+    terrain hulls a separate clipping buffer, leaving primitive pairs at 16 vertices / degree 3."""
     c16, s16 = _cs16()
-    body = core_text() + MULTI.replace("@COS16@", c16).replace("@SIN16@", s16) + ENTRY
+    multi, entry = _terrain_clip() if split_mesh else (MULTI, ENTRY)
+    core = core_text()
+    if split_mesh:
+        core = core.replace("f3 face_pr[CY_EPA_NF];", "f3* face_pr;")
+        core = core.replace("float face_norm2[CY_EPA_NF];", "float* face_norm2;")
+    body = core + multi.replace("@COS16@", c16).replace("@SIN16@", s16) + entry
     body = re.sub(r"\bfloat\b", "real", body)
     body = re.sub(r"\b(fabs|sqrt|fmin|fmax)f\(", r"t_\1(", body)
     clean = ("__device__ __forceinline__ f3 cy_clean(f3 nv, f3 tn) {  // (CLEAN_NORMAL)\n"
@@ -854,8 +983,8 @@ __device__ __forceinline__ void sink_put(Sink& o, int slot, real dist, f3 pc, co
 """
     i = body.index("// ------------------------------------------------------------- the pair")
     body = body[:i] + clean + sink + body[i:]
-    if real == "DN":
-        outl = ("cv_gjk", "cy_gjk_rec", "polytope2", "cy_pair")
+    if real == "DN" or extra_outl:
+        outl = extra_outl + (("cv_gjk", "cy_gjk_rec", "polytope2", "cy_pair") if real == "DN" else ())
         n = [0]
 
         def mark(mt):
@@ -863,7 +992,7 @@ __device__ __forceinline__ void sink_put(Sink& o, int slot, real dist, f3 pc, co
             return f"__device__ {'__noinline__' if mt.group(2) in outl else ''} {mt.group(1)}{mt.group(2)}("
         body = re.sub(r"^__device__ (?!__)([\w:]+[ *&]+)(\w+)\(", mark, body, flags=re.M)
         if n[0] != len(outl):
-            raise RuntimeError("cylccd.instantiate: not every out-of-line function of the D1 instance found")
+            raise RuntimeError("cylccd.instantiate: not every out-of-line function found")
     return ((head + body + tail).replace("@NS@", ns).replace("@REAL@", real)
             .replace("@VAL@", "x" if real == "float" else "x.v"))
 
