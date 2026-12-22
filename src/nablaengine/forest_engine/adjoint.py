@@ -1585,7 +1585,7 @@ def contact_row_line(src):
 
 
 def cuda_source(m, max_contacts=None, terrain=None, max_rows=None, params=None, motor=None, surrogate=False,
-                bam=None, noslip_pairs=None):
+                bam=None, noslip_pairs=None, sleeping=False, sleep_tol=1e-6, islands=False):
     """The device code of the forward and the adjoint as one compilation unit, with k_adjoint's launch helpers
     (adj_launch_smem; no __global__ forward kernel, no host main). max_contacts, max_rows: the capacities per world
     (step.check_capacity; None: step.maxcon, step.nefc). An elliptic model gets forest_engine.elliptic's edits, a model
@@ -1606,14 +1606,14 @@ def cuda_source(m, max_contacts=None, terrain=None, max_rows=None, params=None, 
     from nablaengine.forest_engine import world_params
     if terrain is None:
         src = (source.header(m, maxd, 1) + step.EXTRA_HEADER + step.step_header(m, max_contacts, max_rows)
-               + tape.header(m, max_contacts, max_rows=max_rows, **({"motor": True} if motor is not None else {}))
+               + tape.header(m, max_contacts, max_rows=max_rows, sleeping=sleeping, **({"motor": True} if motor is not None else {}))
                + header(m) + source.DEVICE + step.STEP_DEVICE + step.STEP_KERNEL + adjoint_contact.source(m)
                + ADJ_DEVICE + ADJ_KERNEL)
     else:
         from nablaengine.forest_engine import terrain as _ter
         src = (source.header(m, maxd, 1) + step.EXTRA_HEADER
                + _ter.header(step.step_header(m, max_contacts, max_rows), m, terrain)
-               + tape.header(m, max_contacts, tape.kind(terrain), max_rows=max_rows,
+               + tape.header(m, max_contacts, tape.kind(terrain), max_rows=max_rows, sleeping=sleeping,
                              **({"motor": True} if motor is not None else {}))
                + header(m) + source.DEVICE + _ter.step_source(step.STEP_DEVICE + step.STEP_KERNEL, terrain, m)
                + _ter.adjoint_source(adjoint_contact.source(m) + ADJ_DEVICE + ADJ_KERNEL, terrain))
@@ -1688,7 +1688,11 @@ def cuda_source(m, max_contacts=None, terrain=None, max_rows=None, params=None, 
     src = solref.apply(src, m)
     from nablaengine.forest_engine import free_gyro
     src = free_gyro.apply(src, m)
-    return margin.engine(src, m)
+    src = margin.engine(src, m)
+    if sleeping or islands:
+        from nablaengine.forest_engine import schedule
+        src = schedule.engine(src, m, params, sleeping, sleep_tol, islands, bam)
+    return src
 
 
 def auto_stage(m):

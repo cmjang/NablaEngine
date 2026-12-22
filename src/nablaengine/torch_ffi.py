@@ -160,7 +160,7 @@ def sources_sha256():
 def build(arch, model_dir=None, model=None, foot_pairs=None, set_current=True, terrain=None, com_body=None,
           params=None, max_contacts=None, max_rows=None, motor_limits=None, contact_forces=False, actuator=None,
           contact_surrogate=False, foot_wrench=None, contact_frame=False, contact_grad=False, noslip_pairs=None,
-          foot_normal=False, capacity_diag=False):
+          foot_normal=False, capacity_diag=False, sleeping=False, sleep_tol=1e-6, islands=False):
     """Generate and compile the library for the model and architecture arch (sm_XY) and write its artifact into the
     cache directory: the library libdk_g1_torch_<arch>_<key>.so (the CUDA runtime linked statically), the packed model
     constants (.npy) and the model facts (.json); returns the .json's path. Needs mujoco 3.17 and nvcc (CUDA 12.x), no
@@ -203,7 +203,7 @@ def build(arch, model_dir=None, model=None, foot_pairs=None, set_current=True, t
     if cspec is not None:
         contact_forces = cspec
         set_current = False
-    if contact_surrogate or contact_grad or capacity_diag:
+    if contact_surrogate or contact_grad or capacity_diag or sleeping or islands:
         set_current = False
     nsp = jax_ffi._noslip_pairs(m, fp, noslip_pairs)
     if nsp is not None:
@@ -213,7 +213,7 @@ def build(arch, model_dir=None, model=None, foot_pairs=None, set_current=True, t
                               **({"surrogate": True} if contact_surrogate else {}),
                               **({"contact_grad": True} if contact_grad else {}),
                               **({"noslip_pairs": nsp} if nsp is not None else {}),
-                              **({"capacity_diag": True} if capacity_diag else {}))
+                              capacity_diag=capacity_diag, sleeping=sleeping, sleep_tol=sleep_tol, islands=islands)
     if terrain is not None:
         from nablaengine import terrain as _terrain
         set_current = False
@@ -221,10 +221,7 @@ def build(arch, model_dir=None, model=None, foot_pairs=None, set_current=True, t
     units = {k: v for k, v in plan["units"].items() if k != "dk_ffi.cu"}
     defines = {k: v for k, v in plan["defines"].items() if k in units}
     unit_arch = {k: v for k, v in (plan["unit_arch"] or {}).items() if k in units}
-    rec = g1_tape.rec_words(m, mc, g1_tape.kind(terrain), mr_in, **({"motor": True} if motor is not None else {}))
-    if bam is not None:
-        rec += jax_ffi._bam_tape_words(m)
-    rec += jax_ffi._gain_tape_words(m, params)
+    rec = jax_ffi._record_words(g1_tape, m, mc, terrain, mr_in, motor, bam, params, sleeping)
     units["dk_torch.cu"], defines["dk_torch.cu"] = _torch_unit(m, rec), []
     if capacity_diag:
         from nablaengine._optional import FOREST, load as _load
@@ -266,6 +263,7 @@ def build(arch, model_dir=None, model=None, foot_pairs=None, set_current=True, t
                 forest_tree_chol_mode=os.environ.get("DK_FOREST_TREE_CHOL") or "0",
                 con_words=jax_ffi.con_words(m, contact_forces), contact_forces=jax_ffi.contact_info(m, cspec),
                 contact_surrogate=bool(contact_surrogate), contact_grad=bool(contact_grad), noslip_pairs=list(nsp) if nsp is not None else None,
+                sleeping=bool(sleeping), sleep_tol=float(sleep_tol), islands=bool(islands),
                 capacity_diag=bool(capacity_diag), info_words=6 if capacity_diag else 4,
                 consts_sha256=hashlib.sha256(consts.tobytes()).hexdigest(), rec_words=rec,
                 nq=m.nq, nv=m.nv, nu=m.nu, nbody=m.nbody,
@@ -324,7 +322,7 @@ def _stale(js, arch):
 def init(device=None, artifact=None, model_dir=None, model=None, foot_pairs=None, terrain=None, com_body=None,
          params=None, max_contacts=None, max_rows=None, motor_limits=None, contact_forces=False, actuator=None,
          contact_surrogate=False, foot_wrench=None, contact_frame=False, contact_grad=False, noslip_pairs=None,
-         foot_normal=False, capacity_diag=False):
+         foot_normal=False, capacity_diag=False, sleeping=False, sleep_tol=1e-6, islands=False):
     """Load the library and upload the model constants to device (default torch's current CUDA device); idempotent
     per device, one library per process. The library comes from an artifact (build()): artifact (a .json path),
     else $DK_TORCH_ARTIFACT, else the cache's current artifact for the GPU's architecture. Loading an artifact needs
@@ -351,12 +349,12 @@ def init(device=None, artifact=None, model_dir=None, model=None, foot_pairs=None
         if not _STATE:
             _load(torch, dev, artifact, model_dir, model, foot_pairs, terrain, com_body, params, max_contacts, max_rows,
                   motor_limits, contact_forces, actuator, contact_surrogate, foot_wrench, contact_frame, contact_grad, noslip_pairs,
-                  foot_normal, capacity_diag)
+                  foot_normal, capacity_diag, sleeping, sleep_tol, islands)
         elif (artifact is not None or model_dir is not None or model is not None or terrain is not None
               or params is not None or max_contacts is not None or max_rows is not None
               or motor_limits is not None or actuator is not None or contact_forces or contact_surrogate
               or foot_wrench not in (None, False) or contact_frame or contact_grad
-              or noslip_pairs is not None or foot_normal or capacity_diag):
+              or noslip_pairs is not None or foot_normal or capacity_diag or sleeping or islands):
             raise _err("init(artifact / model ...) after the library is loaded: one library per process", RuntimeError)
         cc = torch.cuda.get_device_capability(dev)
         if f"sm_{cc[0]}{cc[1]}" != _STATE["info"]["arch"]:
@@ -370,10 +368,11 @@ def init(device=None, artifact=None, model_dir=None, model=None, foot_pairs=None
 def _load(torch, dev, artifact, model_dir, model, foot_pairs, terrain=None, com_body=None, params=None,
           max_contacts=None, max_rows=None, motor_limits=None, contact_forces=False, actuator=None,
           contact_surrogate=False, foot_wrench=None, contact_frame=False, contact_grad=False, noslip_pairs=None,
-          foot_normal=False, capacity_diag=False):
+          foot_normal=False, capacity_diag=False, sleeping=False, sleep_tol=1e-6, islands=False):
     cc = torch.cuda.get_device_capability(dev)
     arch = os.environ.get("DK_ARCH") or f"sm_{cc[0]}{cc[1]}"
     if (model_dir is not None or model is not None or terrain is not None or params or max_contacts is not None
+            or (artifact is None and (sleeping or islands))
             or max_rows is not None or motor_limits is not None or actuator is not None or contact_forces
             or contact_surrogate or foot_wrench not in (None, False) or contact_frame or contact_grad
             or noslip_pairs is not None or foot_normal or capacity_diag):
@@ -382,7 +381,7 @@ def _load(torch, dev, artifact, model_dir, model, foot_pairs, terrain=None, com_
                    contact_forces=contact_forces, actuator=actuator, contact_surrogate=contact_surrogate,
                    foot_wrench=foot_wrench, contact_frame=contact_frame, contact_grad=contact_grad,
                    noslip_pairs=noslip_pairs, **({"foot_normal": True} if foot_normal else {}),
-                   **({"capacity_diag": True} if capacity_diag else {}))
+                   capacity_diag=capacity_diag, sleeping=sleeping, sleep_tol=sleep_tol, islands=islands)
     else:
         js = _artifact_path(arch, artifact)
         why = _stale(js, arch)
@@ -396,6 +395,8 @@ def _load(torch, dev, artifact, model_dir, model, foot_pairs, terrain=None, com_
                            f"run `python -m nablaengine.torch_ffi build` where they are installed, or set "
                            f"DK_TORCH_ARTIFACT ({e})", RuntimeError) from e
     meta = json.loads(js.read_text())
+    if (sleeping and (not meta.get("sleeping") or float(sleep_tol) != meta["sleep_tol"])) or (islands and not meta.get("islands")):
+        raise ValueError("requested tree schedule does not match the artifact")
     consts = np.ascontiguousarray(np.load(js.parent / meta["consts"]), np.float32)
     if hashlib.sha256(consts.tobytes()).hexdigest() != meta["consts_sha256"]:
         raise _err(f"{meta['consts']} does not match its artifact {js}", RuntimeError)
@@ -408,6 +409,9 @@ def _load(torch, dev, artifact, model_dir, model, foot_pairs, terrain=None, com_
     info.setdefault("contact_surrogate", False)
     info.setdefault("noslip_pairs", None)
     info.setdefault("contact_forces", None)
+    info.setdefault("sleeping", False)
+    info.setdefault("islands", False)
+    info.setdefault("sleep_tol", 1e-6)
     info.setdefault("capacity_diag", False)
     info.setdefault("info_words", 4)
     fns = _bind(lib, info)

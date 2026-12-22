@@ -22,7 +22,7 @@ import nablaengine
 from nablaengine import cuda, fixtures, provenance
 from nablaengine.model import capability
 from nablaengine import engines
-from nablaengine.g1_engine import adjoint, kinematics as g1_kin
+from nablaengine.g1_engine import kinematics as g1_kin
 
 ITERATIONS, SUBSTEPS, CLAMP_KV, NORMAL = 10, 4, 0, 3
 CLAMP_SOFT, GRAD_DECAY = 0.2, 1.0
@@ -981,7 +981,7 @@ def _warn_rows(m, mc_in, mr_in, mc, nefc):
 
 def library_sources(m, foot_pairs, forward_unit=False, target=None, terrain=None, com_body=None, params=None,
                     max_contacts=None, max_rows=None, motor=None, contact_forces=False, bam=None, surrogate=False,
-                    contact_grad=False, noslip_pairs=None, capacity_diag=False):
+                    contact_grad=False, noslip_pairs=None, capacity_diag=False, sleeping=False, sleep_tol=1e-6, islands=False):
     """({file name: CUDA source} of the library's translation units, the packed constants, the per-unit -D options).
     forward_unit: the forward and kinematics kernels in a unit of their own, FWD_UNIT.cu (the text of FWD_VARIANT's unit,
     built with other architecture flags: cuda.arch_flags('forward')), every adjoint variant's unit without them. target:
@@ -1093,6 +1093,12 @@ def library_sources(m, foot_pairs, forward_unit=False, target=None, terrain=None
     if E.forest and params and int(m.opt.noslip_iterations) > 0:
         from nablaengine._optional import FOREST, load as _ld
         _ld("nablaengine.forest_engine", FOREST, "noslip").check_foot(m, params, foot_pairs, noslip_pairs)
+    if sleeping or islands:
+        if not E.forest:
+            raise ValueError("sleeping and islands require the forest engine (engines.prefer_forest)")
+        if latency_mode():
+            raise ValueError("tree scheduling needs the one-warp forest prepass")
+        kw.update(sleeping=sleeping, sleep_tol=sleep_tol, islands=islands)
     engine = adjoint.cuda_source(m, mc_in, ter, **kw)
     pw_off = (g1_step.com_words(m) if E.forest else 3) + (terrain.com_words() - 3 if terrain is not None else 0)
     assert engine.count("#include <cuda_runtime.h>\n") == 1 and engine.count("#include") == 1, \
@@ -1149,7 +1155,12 @@ def library_sources(m, foot_pairs, forward_unit=False, target=None, terrain=None
 
     def osz_host(text):
         text = object_size.host(text, engine) if "object_size" in params.fields else text
-        return _capd.host(text) if _capd is not None else text
+        if _capd is not None:
+            text = _capd.host(text)
+        if sleeping:
+            from nablaengine.forest_engine import schedule
+            text = schedule.host(text)
+        return text
 
     def unit(v, fwd, pfx):
         src = (VARIANT_UNIT.replace("@FWD_SHIM@", FWD_SHIM if fwd else "")
@@ -1220,8 +1231,7 @@ def library_sources(m, foot_pairs, forward_unit=False, target=None, terrain=None
             defines[u] += cuda.forest_hold_defines(target, units[u], defines[u])
     defs = [f"#define {k} {val}" for k, val in (
         ("NQ", m.nq), ("NV", m.nv), ("NU", m.nu), ("NB", m.nbody), ("MAXCON", mc),
-        ("REC_WORDS", g1_tape.rec_words(m, mc, g1_tape.kind(ter), mr_in, **({"motor": True} if motor else {}))
-         + (_bam_tape_words(m) if bam is not None else 0) + _gain_tape_words(m, params)),
+        ("REC_WORDS", _record_words(g1_tape, m, mc, ter, mr_in, motor, bam, params, sleeping)),
         ("OFF_FLAGS", g1_tape.layout(m)["flags"][0]), ("TAPE_REFACT", f"{g1_tape.FLAG_REFACT}u"),
         ("TAPE_NONCONV", f"{g1_tape.FLAG_NONCONV}u"), ("TAPE_SINGULAR", f"{g1_tape.FLAG_SINGULAR}u"),
         ("ADJ_REPLAY_MISMATCH", adjoint.ADJ_REPLAY_MISMATCH), ("NONFINITE_QPOS", NONFINITE_QPOS),
@@ -1323,6 +1333,17 @@ def _act_info(m, bam):
                 bam=dict(key=bam.key(), **{k: v for k, v in _bam.servo(bam).items()}))
 
 
+def _record_words(tape, m, mc, terrain, max_rows, motor, bam, params, sleeping):
+    """Use the same tape options in the CUDA wrapper and both host bindings."""
+    opts = {}
+    if motor:
+        opts["motor"] = True
+    if sleeping:
+        opts["sleeping"] = True
+    words = tape.rec_words(m, mc, tape.kind(terrain), max_rows, **opts)
+    return words + (_bam_tape_words(m) if bam is not None else 0) + _gain_tape_words(m, params)
+
+
 def _gain_tape_words(m, params):
     if not (params and "actuator_kp" in params.fields):
         return 0
@@ -1345,7 +1366,7 @@ def _noslip_pairs(m, foot_pairs, spec):
 
 def build_plan(m, foot_pairs, arch, terrain=None, com_body=None, params=None, max_contacts=None, max_rows=None,
                motor=None, contact_forces=False, bam=None, surrogate=False, contact_grad=False, noslip_pairs=None,
-               capacity_diag=False):
+               capacity_diag=False, sleeping=False, sleep_tol=1e-6, islands=False):
     """How init() builds the library for build target arch: dict(units, consts, defines (library_sources), unit_arch
     ({unit: architecture flags} where they are not -arch=<arch>: every unit on sm_120 by default, the forward unit only
     with $DK_SM120_FRONTEND=split; cuda.arch_flags), arch_flags (forward, adjoint), split (the forward / kinematics
@@ -1369,6 +1390,8 @@ def build_plan(m, foot_pairs, arch, terrain=None, com_body=None, params=None, ma
         cap["noslip_pairs"] = noslip_pairs
     if capacity_diag:
         cap["capacity_diag"] = True
+    if sleeping or islands:
+        cap.update(sleeping=sleeping, sleep_tol=sleep_tol, islands=islands)
     units, consts, defines = library_sources(m, foot_pairs, forward_unit=split, target=arch, terrain=terrain,
                                               com_body=com_body, **({"params": params} if params else {}), **cap)
     fu = FWD_UNIT if split else _tag(FWD_VARIANT)
@@ -1511,7 +1534,7 @@ def _build(units, defines, arch, include, consts, unit_arch=None, prefix="libdk_
 def init(model_dir=None, model=None, foot_pairs=None, terrain=None, com_body=None, params=None, max_contacts=None,
          max_rows=None, motor_limits=None, contact_forces=False, actuator=None, contact_surrogate=False,
          foot_wrench=None, contact_frame=False, contact_grad=False, noslip_pairs=None, foot_normal=False,
-         capacity_diag=False):
+         capacity_diag=False, sleeping=False, sleep_tol=1e-6, islands=False):
     """Load the library for the model (build it on first use), hand it the model constants and register the FFI
     targets; idempotent (later calls return the loaded library; a different model raises). model_dir: a fixtures
     directory (default $DK_FIXTURES, else fixtures/mjlab); model, foot_pairs: an MjModel instead (e.g. the same mjlab
@@ -1579,7 +1602,7 @@ def init(model_dir=None, model=None, foot_pairs=None, terrain=None, com_body=Non
         if (_STATE and model_dir is None and model is None and terrain is None and not params and max_contacts is None
                 and max_rows is None and act is None and not contact_forces and not contact_surrogate
                 and foot_wrench is None and not contact_frame and not contact_grad
-                and noslip_pairs is None and not foot_normal and not capacity_diag):
+                and noslip_pairs is None and not foot_normal and not capacity_diag and not sleeping and not islands):
             return _STATE["info"]
         m, fp, com = _model(model_dir, model, foot_pairs, com_body)
         E = engines.modules(m)
@@ -1606,7 +1629,7 @@ def init(model_dir=None, model=None, foot_pairs=None, terrain=None, com_body=Non
                           **({"surrogate": True} if contact_surrogate else {}),
                           **({"contact_grad": True} if contact_grad else {}),
                           **({"noslip_pairs": nsp} if nsp is not None else {}),
-                          **({"capacity_diag": True} if capacity_diag else {}))
+                          capacity_diag=capacity_diag, sleeping=sleeping, sleep_tol=sleep_tol, islands=islands)
         units, consts, defines, unit_arch = plan["units"], plan["consts"], plan["defines"], plan["unit_arch"]
         fwd_flags, adj_flags, split = plan["arch_flags"]["forward"], plan["arch_flags"]["adjoint"], plan["split"]
         fwd_defines = plan["forward_defines"]
@@ -1619,6 +1642,8 @@ def init(model_dir=None, model=None, foot_pairs=None, terrain=None, com_body=Non
                     or _STATE["info"].get("contact_forces") != contact_info(m, cspec)
                     or bool(_STATE["info"].get("contact_surrogate")) != bool(contact_surrogate)
                     or bool(_STATE["info"].get("contact_grad")) != bool(contact_grad)
+                    or _STATE["info"]["sleeping"] != sleeping or _STATE["info"]["islands"] != islands
+                    or (sleeping and _STATE["info"]["sleep_tol"] != sleep_tol)
                     or bool(_STATE["info"].get("capacity_diag")) != bool(capacity_diag)
                     or _STATE["info"].get("noslip_pairs") != (list(nsp) if nsp is not None else None)
                     or (_STATE["info"]["maxcon"], _STATE["info"]["nefc"]) != (mc, nefc)
@@ -1640,10 +1665,7 @@ def init(model_dir=None, model=None, foot_pairs=None, terrain=None, com_body=Non
         sz = np.zeros(9 * len(VARIANTS), np.int64)
         lib.dk_sizes(ctypes.c_void_p(sz.ctypes.data))
         sz = sz.reshape(len(VARIANTS), 9)
-        rec = g1_tape.rec_words(m, mc, g1_tape.kind(terrain), mr_in, **({"motor": True} if motor else {}))
-        if bam is not None:
-            rec += _bam_tape_words(m)
-        rec += _gain_tape_words(m, params)
+        rec = _record_words(g1_tape, m, mc, terrain, mr_in, motor, bam, params, sleeping)
         for v, row in zip(VARIANTS, sz):
             assert tuple(row[2:9]) == (rec, m.nq, m.nv, mc, v[0], v[1], g1_tape.layout(m)["flags"][0]), (v, row)
         lib.dk_launch_info.argtypes = [ctypes.c_int, ctypes.c_void_p]
@@ -1697,6 +1719,7 @@ def init(model_dir=None, model=None, foot_pairs=None, terrain=None, com_body=Non
                     con_words=con_words(m, contact_forces), contact_forces=contact_info(m, cspec),
                     contact_surrogate=bool(contact_surrogate), contact_grad=bool(contact_grad),
                     noslip_pairs=list(nsp) if nsp is not None else None,
+                    sleeping=bool(sleeping), sleep_tol=float(sleep_tol), islands=bool(islands),
                     capacity_diag=bool(capacity_diag), info_words=6 if capacity_diag else 4,
                     terrain_units=lib_units if terrain is not None else None,
                     sizeof_sim=int(sz[0, 0]), sizeof_adj={_tag(v): int(r[1]) for v, r in zip(VARIANTS, sz)},

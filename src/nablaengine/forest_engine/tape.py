@@ -57,7 +57,7 @@ _NOSLIP_FIELDS = (
 )
 
 
-def _table(m, max_contacts=None, max_rows=None, motor=False, terrain=False):
+def _table(m, max_contacts=None, max_rows=None, motor=False, terrain=False, sleeping=False):
     nc = max_contacts or step.maxcon(m)
     nv, ntri = m.nv, m.nv * (m.nv + 1) // 2
     nlim = int(sum(m.jnt_limited[j] for j in range(m.njnt) if m.jnt_type[j] in (2, 3)))
@@ -86,6 +86,8 @@ def _table(m, max_contacts=None, max_rows=None, motor=False, terrain=False):
             off = -(-off // n) * n
             continue
         n = n(m.nq, nv, ntri, nc, step.nefc(nc, m, max_rows)) if callable(n) else n
+        if sleeping and name == "reserved":
+            n = 2 + int(nv > 64)  # wide nlim followed by awake mask (one bit per kinematic tree)
         if st is not None and name in ("L_H", "L_Q"):
             n = st["nnz_lh" if name == "L_H" else "nnz_lq"]
         out.append((name, define, off, n))
@@ -109,20 +111,20 @@ def kind(terrain):
     return "native" if cfg.mode == "native" else "analytic"
 
 
-def layout(m, max_contacts=None, terrain=False, max_rows=None, motor=False):
+def layout(m, max_contacts=None, terrain=False, max_rows=None, motor=False, sleeping=False):
     """{name: (offset, length)} of a record in 32-bit words (mjlab model: L_H at 192, L_Q at 832, 1472 words). motor:
     a motor-limit build (nablaengine.motor: the mslope field). terrain: a terrain build's record kind (kind())."""
-    return {name: (off, n) for name, _, off, n in _table(m, max_contacts, max_rows, motor, terrain)[0]}
+    return {name: (off, n) for name, _, off, n in _table(m, max_contacts, max_rows, motor, terrain, sleeping)[0]}
 
 
-def rec_words(m, max_contacts=None, terrain=False, max_rows=None, motor=False):
+def rec_words(m, max_contacts=None, terrain=False, max_rows=None, motor=False, sleeping=False):
     """Record length in words (a multiple of ALIGN)."""
-    return _table(m, max_contacts, max_rows, motor, terrain)[1]
+    return _table(m, max_contacts, max_rows, motor, terrain, sleeping)[1]
 
 
-def header(m, max_contacts=None, terrain=False, max_rows=None, motor=False):
+def header(m, max_contacts=None, terrain=False, max_rows=None, motor=False, sleeping=False):
     """#define OFF_* / REC_WORDS / TAPE_* for the engine's CUDA code (step.py)."""
-    tab, total = _table(m, max_contacts, max_rows, motor, terrain)
+    tab, total = _table(m, max_contacts, max_rows, motor, terrain, sleeping)
     lines = [f"#define REC_WORDS {total}  // tape record (tape.py): words per world and substep"]
     lines += [f"#define {define} {off}  // {name}, {n} words" for name, define, off, n in tab]
     lines += [f"#define TAPE_REFACT {FLAG_REFACT}u", f"#define TAPE_NONCONV {FLAG_NONCONV}u",
@@ -140,7 +142,7 @@ def tri_unpack(packed, n):
     return out
 
 
-def decode(arr, m, max_contacts=None, max_rows=None, motor=False, terrain=False):
+def decode(arr, m, max_contacts=None, max_rows=None, motor=False, terrain=False, sleeping=False):
     """Records (..., REC_WORDS) float32 -> dict of arrays (leading shape kept): ncon, nefc, nlim, niter, flags (and
     unsupported / refact / nonconv / singular / verify_diff / lq_tree: L_Q = R, Q = R' R, the tree factor / lh_sparse: L_H = R on P_H, nv128
     the sparse Newton factor), min_nu,
@@ -148,13 +150,17 @@ def decode(arr, m, max_contacts=None, max_rows=None, motor=False, terrain=False)
     ncon), qpos, qvel, qacc, qacc_adv, L_H, L_Q (packed triangles; the pattern storage records, whose L_Q / L_H hold only
     their patterns' entries, expanded with zeros elsewhere);
     motor: a motor-limit build's record, with mslope (-df/dqdot per dof); terrain: a terrain build's record kind
-    (kind()), with elem (the contact's terrain element) and, native, taux."""
+    (kind()), with elem (the contact's terrain element) and, native, taux. A sleeping build also returns awake_mask (uint64)."""
     a = np.ascontiguousarray(arr, np.float32)
-    nw = rec_words(m, max_contacts, terrain, max_rows=max_rows, motor=motor)
+    nw = rec_words(m, max_contacts, terrain, max_rows=max_rows, motor=motor, sleeping=sleeping)
     assert a.shape[-1] == nw, (a.shape, nw)
     u = a.view(np.uint32)
-    lay = layout(m, max_contacts, terrain, max_rows=max_rows, motor=motor)
-    sl = lambda name: slice(lay[name][0], lay[name][0] + lay[name][1])
+    lay = layout(m, max_contacts, terrain, max_rows=max_rows, motor=motor, sleeping=sleeping)
+
+    def sl(name):
+        off, length = lay[name]
+        return slice(off, off + length)
+
     hdr, flags = u[..., lay["hdr"][0]].astype(np.int64), u[..., lay["flags"][0]].astype(np.int64)
     nlim = u[..., lay["reserved"][0]].astype(np.int64) if m.nv > 64 else (hdr >> 18) & 63
     out = dict(ncon=hdr & 255, nefc=(hdr >> 8) & 1023, nlim=nlim, niter=hdr >> 24, flags=flags,
@@ -164,6 +170,9 @@ def decode(arr, m, max_contacts=None, max_rows=None, motor=False, terrain=False)
                lh_sparse=(flags & FLAG_LH_SPARSE) != 0, h_lowrank=(flags & FLAG_H_LOWRANK) != 0,
                h_dense=(flags & FLAG_H_DENSE) != 0,
                min_nu=a[..., lay["min_nu"][0]])
+    if sleeping:
+        mask = u[..., sl("reserved")][..., -2:].astype(np.uint64)
+        out["awake_mask"] = mask[..., 0] | (mask[..., 1] << np.uint64(32))
     cw = u[..., sl("clamp")].astype(np.uint64)
     out["clamp"] = sum(cw[..., k] << np.uint64(32 * k) for k in range(cw.shape[-1]))
     out["clamp_dof"] = ((cw[..., :, None] >> np.arange(32, dtype=np.uint64)) & np.uint64(1)).astype(bool).reshape(
