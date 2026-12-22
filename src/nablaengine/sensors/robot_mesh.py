@@ -22,13 +22,17 @@ def bvh(tris, sah=True):
     """(node bounds (n, 6) lo / hi, node ints (n, 2), triangle order): ints (left, right) for an inner node, (-(first) - 1,
     count) for a leaf over tris[order[first:first + count]]; node 0 is the root. sah: a binned surface-area heuristic
     split (SAH_BINS bins on the longest centroid axis), else the median."""
+    # Root at depth zero, one pending sibling per level plus the current node.
+    max_depth = 31
+    if len(tris) > LEAF << max_depth:
+        raise ValueError("Mesh exceeds the 32-entry traversal stack capacity")
     t3 = tris.reshape(-1, 3, 3)
     cen, lo_t, hi_t = t3.mean(1), t3.min(1), t3.max(1)
     order = np.arange(len(tris))
     bounds, ints = [], []
-    stack = [(0, len(tris), -1, 0)]
+    stack = [(0, len(tris), -1, 0, 0)]
     while stack:
-        s, e, parent, side = stack.pop()
+        s, e, parent, side, depth = stack.pop()
         idx = order[s:e]
         node = len(bounds)
         lo, hi = lo_t[idx].min(0), hi_t[idx].max(0)
@@ -57,7 +61,9 @@ def bvh(tris, sah=True):
                 if ln[k] and rn[k + 1]:
                     cost[k] = _area(llo[k], lhi[k]) * ln[k] + _area(rlo[k + 1], rhi[k + 1]) * rn[k + 1]
             k = int(np.argmin(cost))
-            if np.isfinite(cost[k]):
+            # Each child must still fit if all subsequent splits are medians.
+            capacity = LEAF << (max_depth - depth - 1)
+            if np.isfinite(cost[k]) and max(ln[k], rn[k + 1]) <= capacity:
                 left = b <= k
                 order[s:e] = np.concatenate([idx[left], idx[~left]])
                 mid = int(left.sum())
@@ -66,8 +72,8 @@ def bvh(tris, sah=True):
         else:
             order[s:e] = idx[np.argpartition(c[:, ax], mid)]
         ints[node] = [0, 0]
-        stack.append((s + mid, e, node, 1))
-        stack.append((s, s + mid, node, 0))
+        stack.append((s + mid, e, node, 1, depth + 1))
+        stack.append((s, s + mid, node, 0, depth + 1))
     return np.asarray(bounds, np.float32), np.asarray(ints, np.int32), order
 
 
@@ -93,7 +99,7 @@ def load(mjcf, model, group=2, cache=None, simplify=0.0):
     by a locked joint: the nearest ancestor that model has, at the pose in mjcf's qpos0; asserted to exist). Cached in `cache` (a directory).
     simplify > 0: the meshes simplified by vertex clustering at that cell size (metres; cluster())."""
     src = Path(mjcf)
-    key = hashlib.sha256(src.read_bytes() + str(group).encode() + b"sah16rgba" + str(float(simplify)).encode()
+    key = hashlib.sha256(src.read_bytes() + str(group).encode() + b"sah16rgba-depth31" + str(float(simplify)).encode()
                          + ",".join(model.body(b).name for b in range(model.nbody)).encode()).hexdigest()[:16]
     path = Path(cache) / f"robot_mesh_{key}.npz" if cache else None
     if path is not None and path.exists():

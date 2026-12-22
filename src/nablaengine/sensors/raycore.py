@@ -402,7 +402,7 @@ __device__ void cast_robot(const Scene& S, int w, const float* p, const float* v
         if (*best >= 0.f && tnear > *best) continue;
       }
       const float iv[3] = {1.f / lv[0], 1.f / lv[1], 1.f / lv[2]};
-      int stack[32], sp = 0;  // (median-split BVH depth: about log2(triangles / LEAF) + 1 < 20)
+      int stack[32], sp = 0;  // (robot_mesh.bvh limits the depth to 31)
       stack[sp++] = S.mroot[g];
       float hit = -1.f, hn[3] = {0.f, 0.f, 0.f};
       while (sp) {
